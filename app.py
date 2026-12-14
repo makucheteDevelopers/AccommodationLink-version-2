@@ -1,23 +1,14 @@
 """
-Accommodation Link — v2 single-file app
+Accommodation Link — single-file MVP (Gold & Navy theme)
 Run: python app.py  ->  http://127.0.0.1:5000
 Admin: admin@accommodationlink.co.zw / Admin@123
 """
 import os, sqlite3, secrets, string, re, time, json
 from functools import wraps
-from datetime import datetime, timedelta
 from flask import (Flask, request, session, redirect, url_for, render_template_string,
                    flash, g, send_from_directory, abort, jsonify)
 from werkzeug.security import generate_password_hash, check_password_hash
 from PIL import Image, ImageDraw, ImageFont
-
-# ---------- FACE MATCH (optional) ----------
-try:
-    import numpy as np
-    import cv2
-    _CV_OK = True
-except Exception:
-    _CV_OK = False
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -29,10 +20,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-this-on-render-to-a-long-random-key-12345")
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
 
-
-# =============================================================
-# DB LAYER
-# =============================================================
+# ---------- DB ----------
 def db():
     if "db" not in g:
         g.db = sqlite3.connect(DB_PATH)
@@ -43,7 +31,8 @@ def db():
 @app.teardown_appcontext
 def close_db(exc):
     d = g.pop("db", None)
-    if d: d.close()
+    if d:
+        d.close()
 
 def q(sql, args=(), one=False):
     cur = db().execute(sql, args)
@@ -55,201 +44,80 @@ def ex(sql, args=()):
     db().commit()
     return cur.lastrowid
 
-def _schema_version(d):
-    try:
-        row = d.execute("SELECT value FROM settings WHERE key='schema_version'").fetchone()
-        return int(row["value"]) if row and row["value"] else 1
-    except Exception:
-        return 1
-
-
 def init_db():
     with app.app_context():
         d = db()
         d.executescript("""
-        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          admin_id INTEGER, action TEXT, target_table TEXT, target_id INTEGER,
-          meta TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          listing_id INTEGER, reason TEXT NOT NULL, note TEXT, reporter_ip TEXT,
-          status TEXT DEFAULT 'open', actioned_by INTEGER,
+        CREATE TABLE IF NOT EXISTS users(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL CHECK(role IN ('admin','landlord','agent')),
+          full_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, phone TEXT UNIQUE NOT NULL,
+          password_hash TEXT NOT NULL, verification_status TEXT DEFAULT 'unverified',
+          verified_badge INTEGER DEFAULT 0, blacklisted INTEGER DEFAULT 0, bio TEXT,
           created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          token TEXT UNIQUE NOT NULL, listing_id INTEGER, agent_id INTEGER,
-          tenant_name TEXT, tenant_phone TEXT, tenant_email TEXT,
-          status TEXT DEFAULT 'open',
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          last_activity TEXT DEFAULT CURRENT_TIMESTAMP);
-        CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          conversation_id INTEGER,
-          sender TEXT NOT NULL CHECK(sender IN ('tenant','agent')),
-          body TEXT NOT NULL,
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP, read_at TEXT);
-        CREATE TABLE IF NOT EXISTS pricing_tiers(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT NOT NULL, type TEXT NOT NULL CHECK(type IN ('per_listing','subscription')),
-          duration_days INTEGER NOT NULL, listing_limit INTEGER,
-          price_usd REAL NOT NULL, price_zwg REAL, active INTEGER DEFAULT 1);
-        CREATE TABLE IF NOT EXISTS subscriptions(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id INTEGER, tier_id INTEGER, payment_id INTEGER,
+        CREATE TABLE IF NOT EXISTS verifications(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+          id_doc_url TEXT, title_deed_url TEXT, agent_license_url TEXT,
+          status TEXT DEFAULT 'pending', admin_note TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS pricing_tiers(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+          type TEXT NOT NULL CHECK(type IN ('per_listing','subscription')), duration_days INTEGER NOT NULL,
+          listing_limit INTEGER, price_usd REAL NOT NULL, price_zwg REAL, active INTEGER DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS listings(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+          type TEXT NOT NULL CHECK(type IN ('rent','sale','shop')), title TEXT NOT NULL, description TEXT,
+          price REAL NOT NULL, currency TEXT DEFAULT 'USD', rooms INTEGER, amenities TEXT,
+          city TEXT NOT NULL, suburb TEXT, lat REAL, lng REAL, contact_name TEXT, contact_phone TEXT,
+          status TEXT DEFAULT 'draft', views INTEGER DEFAULT 0, clicks INTEGER DEFAULT 0,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP, expires_at TEXT);
+        CREATE TABLE IF NOT EXISTS listing_photos(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE,
+          url TEXT NOT NULL, watermarked INTEGER DEFAULT 0, sort_order INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS payments(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id),
+          listing_id INTEGER REFERENCES listings(id), tier_id INTEGER REFERENCES pricing_tiers(id),
+          type TEXT NOT NULL, amount REAL NOT NULL, currency TEXT DEFAULT 'USD', ref_code TEXT UNIQUE NOT NULL,
+          proof_url TEXT, txn_id TEXT, status TEXT DEFAULT 'awaiting_verification', admin_note TEXT,
+          verified_by INTEGER, verified_at TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS subscriptions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER REFERENCES users(id),
+          tier_id INTEGER REFERENCES pricing_tiers(id), payment_id INTEGER REFERENCES payments(id),
           starts_at TEXT DEFAULT CURRENT_TIMESTAMP, ends_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS reports(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE,
+          reason TEXT NOT NULL, note TEXT, reporter_ip TEXT, status TEXT DEFAULT 'open',
+          actioned_by INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS conversations(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL,
+          listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE, agent_id INTEGER REFERENCES users(id),
+          tenant_name TEXT, tenant_phone TEXT, tenant_email TEXT, status TEXT DEFAULT 'open',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP, last_activity TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS messages(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+          sender TEXT NOT NULL CHECK(sender IN ('tenant','agent')), body TEXT NOT NULL,
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP, read_at TEXT);
+        CREATE TABLE IF NOT EXISTS audit_log(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, admin_id INTEGER, action TEXT, target_table TEXT,
+          target_id INTEGER, meta TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
         """)
+        if not q("SELECT 1 FROM users WHERE role='admin'", one=True):
+            ex("INSERT INTO users(role,full_name,email,phone,password_hash,verification_status,verified_badge) VALUES('admin','Administrator','admin@accommodationlink.co.zw','0770000000',?,'verified',1)", (generate_password_hash("Admin@123"),))
+        if not q("SELECT 1 FROM pricing_tiers", one=True):
+            ex("INSERT INTO pricing_tiers(name,type,duration_days,price_usd) VALUES('Per-listing','per_listing',30,5.0)")
+            ex("INSERT INTO pricing_tiers(name,type,duration_days,listing_limit,price_usd) VALUES('Monthly Unlimited','subscription',30,50,20.0)")
         defaults = {
-            "ecocash_number": "0777037403",
-            "ecocash_receiver_name": "Tinotenda Tarsh Makuchete",
-            "whatsapp_support_number": "263771234567",
-            "whatsapp_support_display_name": "Accommodation Link Support",
-            "site_email": "info@accommodationlink.co.zw",
-            "default_currency": "USD",
-            "watermark_text": "Accommodation Link",
-            "site_credit": "Powered by Tinotenda Tarsh Makuchete",
-            "developer_name": "Tinotenda Tarsh Makuchete",
-            "developer_whatsapp": "263771234567",
+            "ecocash_number": "0777037403", "ecocash_receiver_name": "Tinotenda Tarsh Makuchete",
+            "whatsapp_support_number": "263771234567", "whatsapp_support_display_name": "Accommodation Link Support",
+            "site_email": "info@accommodationlink.co.zw", "default_currency": "USD",
+            "watermark_text": "Accommodation Link", "site_credit": "Powered by Tinotenda Tarsh Makuchete",
+            "developer_name": "Tinotenda Tarsh Makuchete", "developer_whatsapp": "263771234567",
             "developer_email": "info@accommodationlink.co.zw",
-            "auto_face_match_enabled": "1",
-            "face_match_threshold": "0.75",
         }
         for k, v in defaults.items():
-            if not d.execute("SELECT 1 FROM settings WHERE key=?", (k,)).fetchone():
-                d.execute("INSERT INTO settings(key,value) VALUES(?,?)", (k, v))
-        if not d.execute("SELECT 1 FROM pricing_tiers").fetchone():
-            d.execute("INSERT INTO pricing_tiers(name,type,duration_days,price_usd) VALUES('Per-listing','per_listing',30,5.0)")
-            d.execute("INSERT INTO pricing_tiers(name,type,duration_days,listing_limit,price_usd) VALUES('Monthly Unlimited','subscription',30,50,20.0)")
+            if not q("SELECT 1 FROM settings WHERE key=?", (k,), one=True): ex("INSERT INTO settings(key,value) VALUES(?,?)", (k, v))
         d.commit()
-        if _schema_version(d) < 2:
-            migrate_v2(d)
-            d.execute("INSERT INTO settings(key,value) VALUES('schema_version','2') ON CONFLICT(key) DO UPDATE SET value='2'")
-            d.commit()
-            print("[init_db] migrate_v2 complete — schema_version = 2")
 
-
-def migrate_v2(d):
-    print("[migrate_v2] rebuilding core tables…")
-    d.execute("PRAGMA foreign_keys = OFF")
-    for t in ("users","verifications","listings","listing_photos","payments"):
-        d.execute(f"DROP TABLE IF EXISTS {t}")
-    d.execute("""
-    CREATE TABLE users(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      role TEXT NOT NULL CHECK(role IN ('admin','landlord','agent','lodge','transport')),
-      full_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, phone TEXT UNIQUE NOT NULL,
-      national_id_number TEXT, password_hash TEXT NOT NULL,
-      verification_status TEXT DEFAULT 'unverified',
-      verified_badge INTEGER DEFAULT 0, face_verified INTEGER DEFAULT 0,
-      blacklisted INTEGER DEFAULT 0, bio TEXT,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    d.execute("""
-    CREATE TABLE verifications(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      role_snapshot TEXT, id_doc_url TEXT, selfie_url TEXT,
-      face_match_score REAL, face_match_status TEXT,
-      title_deed_url TEXT, agent_license_url TEXT, lodge_license_url TEXT,
-      vehicle_reg_url TEXT, vehicle_licence_url TEXT,
-      vehicle_make TEXT, vehicle_model TEXT, vehicle_plate TEXT, vehicle_capacity TEXT,
-      status TEXT DEFAULT 'pending', admin_note TEXT, reviewed_by INTEGER,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    d.execute("""
-    CREATE TABLE listings(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      category TEXT NOT NULL CHECK(category IN (
-        'house_rent','house_sale','shop_rent','shop_sale','stand_sale','lodge')),
-      title TEXT NOT NULL, description TEXT,
-      price REAL NOT NULL, currency TEXT DEFAULT 'USD',
-      rooms INTEGER, amenities TEXT,
-      city TEXT NOT NULL, suburb TEXT, lat REAL, lng REAL,
-      contact_name TEXT, contact_phone TEXT,
-      status TEXT DEFAULT 'draft', views INTEGER DEFAULT 0, clicks INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP, expires_at TEXT,
-      is_featured INTEGER DEFAULT 0,
-      lodging_kind TEXT, star_rating INTEGER,
-      checkin_time TEXT, checkout_time TEXT,
-      rate_per_night REAL, rate_per_week REAL, rate_per_month REAL,
-      max_guests INTEGER, bedrooms INTEGER, bathrooms INTEGER, beds INTEGER,
-      has_wifi INTEGER DEFAULT 0, has_pool INTEGER DEFAULT 0,
-      has_restaurant INTEGER DEFAULT 0, has_parking INTEGER DEFAULT 0,
-      has_ac INTEGER DEFAULT 0, has_dstv INTEGER DEFAULT 0,
-      has_breakfast INTEGER DEFAULT 0, has_gym INTEGER DEFAULT 0,
-      has_laundry INTEGER DEFAULT 0, policies TEXT, nearby_attractions TEXT,
-      area_sqm REAL, title_deed_status TEXT, zoning TEXT, road_access TEXT,
-      services_available TEXT, price_per_sqm REAL);
-    """)
-    d.execute("""
-    CREATE TABLE listing_photos(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      listing_id INTEGER REFERENCES listings(id) ON DELETE CASCADE,
-      url TEXT NOT NULL, watermarked INTEGER DEFAULT 0, sort_order INTEGER DEFAULT 0);
-    """)
-    d.execute("""
-    CREATE TABLE payments(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id),
-      listing_id INTEGER REFERENCES listings(id),
-      tier_id INTEGER REFERENCES pricing_tiers(id),
-      duration_id INTEGER,
-      type TEXT NOT NULL CHECK(type IN ('listing_fee','subscription')),
-      amount REAL NOT NULL, currency TEXT DEFAULT 'USD',
-      ref_code TEXT UNIQUE NOT NULL, proof_url TEXT, txn_id TEXT,
-      status TEXT DEFAULT 'awaiting_verification', admin_note TEXT,
-      verified_by INTEGER, verified_at TEXT,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    d.execute("""
-    CREATE TABLE listing_durations(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      label TEXT NOT NULL, days INTEGER NOT NULL, price_usd REAL NOT NULL,
-      active INTEGER DEFAULT 1);
-    """)
-    if not d.execute("SELECT 1 FROM listing_durations").fetchone():
-        for label, days, price in [("7 days",7,3.0),("30 days",30,8.0),("90 days",90,15.0)]:
-            d.execute("INSERT INTO listing_durations(label,days,price_usd) VALUES(?,?,?)", (label,days,price))
-    d.execute("""
-    CREATE TABLE transport_providers(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      business_name TEXT NOT NULL,
-      provider_type TEXT NOT NULL CHECK(provider_type IN ('taxi','shuttle','truck','mover','bus','mixed')),
-      city TEXT NOT NULL, service_areas TEXT, description TEXT,
-      phone TEXT, whatsapp TEXT, email TEXT, logo_url TEXT, vehicle_summary TEXT,
-      verified INTEGER DEFAULT 0, blacklisted INTEGER DEFAULT 0,
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    d.execute("""
-    CREATE TABLE transport_requests(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      requester_user_id INTEGER REFERENCES users(id),
-      requester_name TEXT, requester_phone TEXT,
-      request_type TEXT NOT NULL CHECK(request_type IN ('moving','taxi','shuttle','truck','bus','other')),
-      from_location TEXT, to_location TEXT,
-      when_date TEXT, when_time TEXT,
-      description TEXT, budget TEXT, city TEXT,
-      linked_listing_id INTEGER REFERENCES listings(id),
-      status TEXT DEFAULT 'open' CHECK(status IN ('open','matched','closed')),
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    d.execute("""
-    CREATE TABLE transport_quotes(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      request_id INTEGER REFERENCES transport_requests(id) ON DELETE CASCADE,
-      provider_id INTEGER REFERENCES transport_providers(id) ON DELETE CASCADE,
-      price REAL, message TEXT,
-      status TEXT DEFAULT 'sent' CHECK(status IN ('sent','accepted','declined')),
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
-    """)
-    if not d.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
-        d.execute("INSERT INTO users(role,full_name,email,phone,password_hash,verification_status,verified_badge,face_verified) "
-                  "VALUES('admin','Administrator','admin@accommodationlink.co.zw','0770000000',?,'verified',1,1)",
-                  (generate_password_hash("Admin@123"),))
-    d.execute("PRAGMA foreign_keys = ON")
-    print("[migrate_v2] done.")
-
-
-# =============================================================
-# HELPERS
-# =============================================================
+# ---------- Helpers ----------
 def get_setting(key, default=""):
     r = q("SELECT value FROM settings WHERE key=?", (key,), one=True)
     return r["value"] if r else default
@@ -257,6 +125,15 @@ def get_setting(key, default=""):
 def set_setting(key, value):
     ex("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
+def expire_old_boosts():
+    try:
+        from datetime import datetime
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Auto-expire any active listing where expires_at has passed
+        ex("UPDATE listings SET status = 'expired' WHERE expires_at IS NOT NULL AND expires_at != '' AND expires_at < ? AND status = 'active'", (now,))
+        ex("UPDATE listings SET is_featured = 0 WHERE is_featured = 1 AND featured_until IS NOT NULL AND featured_until < ?", (now,))
+    except Exception as e:
+        print("Expire error:", e)
 def current_user():
     uid = session.get("uid")
     return q("SELECT * FROM users WHERE id=?", (uid,), one=True) if uid else None
@@ -290,18 +167,18 @@ def watermark_image(filepath, text):
     try:
         if filepath.lower().endswith(".pdf"): return
         img = Image.open(filepath).convert("RGBA")
-        txt = Image.new("RGBA", img.size, (0,0,0,0))
+        txt = Image.new("RGBA", img.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(txt)
         try: font = ImageFont.truetype("arial.ttf", max(20, img.size[0] // 30))
         except Exception: font = ImageFont.load_default()
         try:
-            bbox = draw.textbbox((0,0), text, font=font)
-            w, h = bbox[2]-bbox[0], bbox[3]-bbox[1]
-        except Exception: w, h = len(text)*12, 20
+            bbox = draw.textbbox((0, 0), text, font=font)
+            w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        except Exception: w, h = len(text) * 12, 20
         pos = (img.size[0] - w - 20, img.size[1] - h - 20)
-        for dx in (-1,0,1):
-            for dy in (-1,0,1): draw.text((pos[0]+dx, pos[1]+dy), text, fill=(0,0,0,120), font=font)
-        draw.text(pos, text, fill=(255,255,255,180), font=font)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1): draw.text((pos[0] + dx, pos[1] + dy), text, fill=(0, 0, 0, 120), font=font)
+        draw.text(pos, text, fill=(255, 255, 255, 180), font=font)
         Image.alpha_composite(img, txt).convert("RGB").save(filepath)
     except Exception as e: print("Watermark failed:", e)
 
@@ -311,11 +188,16 @@ def save_upload(file, prefix):
     name = f"{prefix}_{secrets.token_hex(8)}.{ext}"
     path = os.path.join(UPLOAD_DIR, name)
     file.save(path)
-    if ext in {"png","jpg","jpeg","webp"}: watermark_image(path, get_setting("watermark_text", "Accommodation Link"))
+    if ext in {"png", "jpg", "jpeg", "webp"}: watermark_image(path, get_setting("watermark_text", "Accommodation Link"))
     return name
 
+PRIVATE_PREFIXES = ("id_", "td_", "lic_", "pay")
 @app.route("/uploads/<path:name>")
-def uploaded(name): return send_from_directory(UPLOAD_DIR, name)
+def uploaded(name):
+    if os.path.basename(name).startswith(PRIVATE_PREFIXES):
+        u = current_user()
+        if not (u and u["role"] == "admin"): abort(404)
+    return send_from_directory(UPLOAD_DIR, name)
 
 def active_subscription(uid):
     return q("SELECT * FROM subscriptions WHERE user_id=? AND ends_at > datetime('now') ORDER BY ends_at DESC LIMIT 1", (uid,), one=True)
@@ -347,165 +229,126 @@ def tel_number(phone):
     elif not p.startswith("+"): p = "+" + p
     return p
 
-def expire_old_boosts():
-    try:
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ex("UPDATE listings SET status='expired' WHERE expires_at IS NOT NULL AND expires_at != '' AND expires_at < ? AND status NOT IN ('expired','draft')", (now,))
-    except Exception as e:
-        print("Expire error:", e)
-
-
-# ---------- price & WhatsApp helpers (BLOCK 3) ----------
-PERIOD_MAP = {
-    "house_rent": "/ month",
-    "house_sale": "total",
-    "shop_rent": "/ month",
-    "shop_sale": "total",
-    "stand_sale": "total",
-    "lodge": "/ night (from)",
-}
-
-def price_label(listing, short=False):
-    if not listing: return ""
-    cur = listing["currency"] or "USD"
-    cat = listing["category"]
-    try: amt = float(listing["price"])
-    except Exception: amt = 0.0
-    if short:
-        prefix = "$" if cur == "USD" else f"{cur} "
-        return f"{prefix}{amt:,.0f}"
-    suffix = PERIOD_MAP.get(cat, "")
-    if cat == "lodge" and listing["rate_per_night"]:
-        try:
-            return f"{cur} {float(listing['rate_per_night']):,.2f} / night (from)"
-        except Exception: pass
-    return f"{cur} {amt:,.2f} {suffix}".strip()
-
-def wa_listing_link(listing, base_url=""):
-    if not listing: return "#"
-    phone = wa_number(listing["contact_phone"] or "")
-    title = listing["title"] or ""
-    suburb = listing["suburb"] or ""
-    city = listing["city"] or ""
-    price = price_label(listing)
-    msg = (f"Hi, I saw your listing '{title}' in {suburb}, {city} on Accommodation Link. "
-           f"Price: {price}. Is it still available? Can I view?")
-    import urllib.parse
-    return f"https://wa.me/{phone}?text={urllib.parse.quote(msg)}"
-
-
-# ---------- KYC helpers ----------
-def validate_zw_id(s):
-    if not s: return False
-    s = s.strip().upper().replace(" ", "")
-    return bool(re.match(r"^\d{2}-?\d{6,7}-?[A-Z]-?\d{2}$", s))
-
-def face_verify(selfie_path, id_doc_path, threshold=0.75):
-    """
-    Returns (score, status).
-    status ∈ {'auto_pass','manual_needed','manual_only'}
-    Never raises.
-    """
-    if not _CV_OK:
-        return (None, "manual_only")
-    try:
-        def faces_in(path):
-            img = cv2.imread(path)
-            if img is None: return 0, None
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            casc = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-            f = casc.detectMultiScale(gray, 1.1, 4)
-            return len(f), f
-
-        n1, f1 = faces_in(selfie_path)
-        n2, f2 = faces_in(id_doc_path)
-        if n1 != 1 or n2 < 1:
-            return (0.0, "manual_needed")
-        x1,y1,w1,h1 = f1[0]
-        ar_selfie = w1 / h1
-        ar_id = (f2[0][2] / f2[0][3]) if len(f2) else 0
-        diff = abs(ar_selfie - ar_id)
-        score = max(0.0, min(1.0, 1.0 - diff*2))
-        status = "auto_pass" if score >= threshold else "manual_needed"
-        return (round(score, 3), status)
-    except Exception as e:
-        print("face_verify error:", e)
-        return (None, "manual_only")
-
-
-# =============================================================
-# BASE TEMPLATE (unchanged aesthetic + tab-bar hook)
-# =============================================================
+# ---------- Base Template ----------
 BASE_HTML = """
 <!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Accommodation Link</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%230a1f44'/%3E%3Ctext x='32' y='44' font-family='Georgia,serif' font-size='32' font-weight='bold' text-anchor='middle' fill='%23d4af37'%3EAL%3C/text%3E%3C/svg%3E">
 <style>
-:root{--navy:#0a1f44;--navy2:#122a5c;--gold:#d4af37;--gold2:#e8c860;--bg:#f7f6f2;--line:#e3dfd2;--muted:#6b7280;}
+:root{--navy:#0a1f44;--navy2:#122a5c;--gold:#d4af37;--gold2:#e8c860;--bg:#f7f6f2;--card:#fff;--line:#e3dfd2;--muted:#6b7280;--brand:var(--gold);--brand2:var(--gold2);}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:#111;display:flex;flex-direction:column;min-height:100vh}
 a{color:var(--navy);text-decoration:none}a:hover{color:var(--gold)}
-header{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 100%);color:#fff;padding:14px 22px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;border-bottom:3px solid var(--gold)}
-header .logo{font-family:Georgia,serif;font-weight:700;font-size:22px;color:var(--gold)}
+header{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 100%);color:#fff;padding:14px 22px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;border-bottom:3px solid var(--gold);box-shadow:0 2px 12px rgba(10,31,68,.25)}
+header .logo{font-family:Georgia,"Times New Roman",serif;font-weight:700;font-size:22px;letter-spacing:.5px;color:var(--gold);text-shadow:0 1px 2px rgba(0,0,0,.4)}
+header .logo:hover{color:var(--gold2)}
 header nav{margin-left:auto;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-header nav a{color:#eae6da;padding:7px 12px;border-radius:6px;font-size:14px}
+header nav a{color:#eae6da;padding:7px 12px;border-radius:6px;font-size:14px;transition:.15s}
 header nav a:hover{background:rgba(212,175,55,.18);color:var(--gold)}
 main{max-width:1150px;margin:20px auto;padding:0 14px;flex:1;width:100%}
-.card{background:#fff;border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px rgba(10,31,68,.04)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
 .listing{border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff;transition:.15s}
 .listing:hover{box-shadow:0 6px 20px rgba(10,31,68,.12);transform:translateY(-2px)}
 .listing img{width:100%;height:170px;object-fit:cover;background:#ddd}
 .listing .body{padding:10px}
 .price{color:var(--navy);font-weight:800;font-size:17px}
-.btn{display:inline-block;background:var(--gold);color:var(--navy);padding:9px 14px;border-radius:8px;border:0;cursor:pointer;font-weight:700}
-.btn:hover{background:var(--gold2)}
-.btn.sec{background:#eee7d3}.btn.danger{background:#c0392b;color:#fff}
-.btn.wa{background:#25D366;color:#fff}.btn.call{background:var(--navy);color:#fff}
+.price::before{content:"◆ ";color:var(--gold);font-size:12px}
+.btn{display:inline-block;background:var(--gold);color:var(--navy);padding:9px 14px;border-radius:8px;border:0;cursor:pointer;font-weight:700;transition:.15s}
+.btn:hover{background:var(--gold2);color:var(--navy)}
+.btn.sec{background:#eee7d3;color:var(--navy)}.btn.sec:hover{background:#e0d6b8}
+.btn.danger{background:#c0392b;color:#fff}.btn.danger:hover{background:#a02f24}
+.btn.wa{background:#25D366;color:#fff}.btn.wa:hover{background:#1eb85a}
+.btn.call{background:var(--navy);color:#fff}.btn.call:hover{background:var(--navy2)}
 .btn.sm{padding:6px 10px;font-size:13px}
-input,select,textarea{padding:9px;border:1px solid var(--line);border-radius:8px;width:100%;font:inherit}
+input,select,textarea{padding:9px;border:1px solid var(--line);border-radius:8px;width:100%;font:inherit;background:#fff}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--gold);outline-offset:0;border-color:var(--gold)}
 label{display:block;margin:8px 0 4px;font-weight:600;font-size:13px;color:var(--navy)}
 .row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:160px}
 .flash{background:#f4ecd0;border:1px solid var(--gold);color:var(--navy);padding:10px;border-radius:8px;margin-bottom:12px}
 .flash.err{background:#fde8e8;border-color:#f5b5b5;color:#7a1f1f}
-.badge{display:inline-block;background:var(--navy);color:var(--gold);font-size:11px;padding:3px 9px;border-radius:99px;font-weight:700}
+.badge{display:inline-block;background:var(--navy);color:var(--gold);font-size:11px;padding:3px 9px;border-radius:99px;font-weight:700;letter-spacing:.3px}
 .badge.pending{background:#fff4d6;color:#8a6200}.badge.rej{background:#fde8e8;color:#c0392b}
-.badge.ok{background:#d1f0d9;color:#166534}
+.badge.featured{background:#16a34a;color:#fff}
 table{width:100%;border-collapse:collapse;font-size:14px}
 th,td{padding:8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 th{background:#faf7ee;color:var(--navy);font-weight:700}
 .muted{color:var(--muted);font-size:13px}
 h1,h2{margin:0 0 12px;color:var(--navy)}
-.hero{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 55%,#3a2a00 100%);color:#fff;padding:36px 22px;border-radius:12px;margin-bottom:16px;border-bottom:3px solid var(--gold)}
-.hero h1{font-size:26px;margin-bottom:6px;color:#fff}
+h1{font-family:Georgia,"Times New Roman",serif;letter-spacing:.3px}
+.hero{background:linear-gradient(135deg,var(--navy) 0%,var(--navy2) 55%,#3a2a00 100%);color:#fff;padding:40px 22px;border-radius:12px;margin-bottom:16px;border-bottom:3px solid var(--gold);position:relative;overflow:hidden}
+.hero::after{content:"";position:absolute;top:0;right:-80px;width:280px;height:280px;background:radial-gradient(circle,rgba(212,175,55,.35) 0%,transparent 70%);pointer-events:none}
+.hero h1{font-size:28px;margin-bottom:6px;color:#fff;font-family:Georgia,serif;letter-spacing:.4px}
 .hero h1 em{color:var(--gold);font-style:normal}
-.searchbar{background:#fff;padding:14px;border-radius:10px;margin-top:14px;display:flex;gap:10px;flex-wrap:wrap}
+.searchbar{background:#fff;padding:14px;border-radius:10px;margin-top:16px;display:flex;gap:10px;flex-wrap:wrap;box-shadow:0 4px 16px rgba(0,0,0,.15)}
 .searchbar>*{flex:1;min-width:140px}
 .modal-bg{display:none;position:fixed;inset:0;background:rgba(10,31,68,.65);z-index:99;align-items:center;justify-content:center;padding:20px}
-.modal{background:#fff;padding:20px;border-radius:10px;max-width:520px;width:100%;max-height:90vh;overflow:auto}
+.modal{background:#fff;padding:20px;border-radius:10px;max-width:520px;width:100%;max-height:90vh;overflow:auto;border-top:4px solid var(--gold)}
 .chat-box{background:#fafbfc;border:1px solid var(--line);border-radius:10px;padding:14px;max-height:60vh;overflow:auto}
-.msg{padding:8px 12px;border-radius:8px;margin-bottom:8px;max-width:80%}
-.msg.tenant{background:#e7f0ff;margin-right:auto}.msg.agent{background:#f4ecd0;margin-left:auto}
+.msg{padding:8px 12px;border-radius:8px;margin-bottom:8px;max-width:80%;word-wrap:break-word}
+.msg.tenant{background:#e7f0ff;margin-right:auto}.msg.agent{background:#f4ecd0;margin-left:auto;border-left:3px solid var(--gold)}
 .msg .t{font-size:11px;color:var(--muted);display:block;margin-top:4px}
-.tabs{display:flex;gap:6px;border-bottom:2px solid var(--gold);margin-bottom:16px;flex-wrap:wrap}
-.tabs a{padding:8px 14px;background:#eee7d3;color:var(--navy);border-radius:8px 8px 0 0;font-weight:700;font-size:13px}
-.tabs a.active{background:var(--gold);color:var(--navy)}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--gold);margin-left:4px;box-shadow:0 0 0 2px rgba(212,175,55,.3)}
+.warn{background:#fff8e1;border:1px solid var(--gold);border-left:4px solid var(--gold);padding:8px 12px;border-radius:6px;font-size:13px;margin-bottom:10px;color:#5a4500}
 footer{text-align:center;padding:20px 14px;margin-top:28px;background:var(--navy);color:#d6d1c2;font-size:12px;border-top:3px solid var(--gold)}
-footer em{color:var(--gold)}
+footer em{color:var(--gold);font-style:italic;letter-spacing:.3px}
+footer a{color:#d6d1c2;text-decoration:underline}footer a:hover{color:var(--gold)}
 </style></head><body>
+<!-- FORCE TERMS POPUP ON OPEN -->
+<div id="forceTerms" style="position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px">
+  <div style="background:white;max-width:520px;width:100%;max-height:85vh;overflow:auto;border-radius:16px;padding:22px">
+    <h2 style="margin:0 0 6px">Welcome to Accommodation Link 🏠</h2>
+    <p style="font-size:13px;color:#64748B;margin:0 0 12px">Please read and agree to continue</p>
+    <div style="font-size:13px;line-height:1.7;color:#334155;background:#F8FAFC;border-radius:10px;padding:14px;max-height:280px;overflow:auto">
+  <p><b>1. Acceptance:</b> By using Accommodation Link you agree to these Terms. If you do not agree, do not use the site.</p>
+  <p><b>2. Who We Are:</b> Accommodation Link is a listing platform in Zimbabwe connecting landlords / agents with tenants. We do NOT own the houses listed and we are NOT a party to any rental agreement.</p>
+  <p><b>3. Accounts:</b> You must provide true name, phone number and suburb. You are responsible for your account. One account per person. Fake accounts will be banned.</p>
+  <p><b>4. Landlord / Agent Rules:</b> Only list properties you own or are authorised to list. Price, suburb, city, rooms, type, photos and availability must be true and up to date. Remove listing when taken. No fake photos, no bait pricing, no charging viewing fees through this site.</p>
+  <p><b>5. Tenant Rules:</b> Only contact landlords about listings you are genuinely interested in. No spam, no harassment, no abusive language on WhatsApp / calls. Be on time for viewings or cancel in advance.</p>
+  <p><b>6. Viewings & Payments - VERY IMPORTANT:</b> ALWAYS view the house in person before paying ANY money. Never send deposit, rent or viewing fee via EcoCash / bank before viewing. Meet at the property, check ID of landlord, ask for proof of ownership / authority. Accommodation Link does NOT handle rent, deposits or refunds.</p>
+  <p><b>7. Scams & Safety:</b> If someone asks for money before viewing, asks you to pay to a different name, or price is too good to be true - STOP and report via WhatsApp support. We will ban scammers but you must verify before paying.</p>
+  <p><b>8. Boost / Featured Listings:</b> Paid Boost / Featured only gives more visibility. It does NOT guarantee tenants and is non-refundable once activated, unless listing was removed by us in error.</p>
+  <p><b>9. Prohibited Content:</b> No porn, no drugs, no violence, no hate speech, no discrimination, no posting other people's phone numbers or photos without permission.</p>
+  <p><b>10. Privacy:</b> Your name, phone and listings are visible to other users so they can contact you about houses. We do NOT sell your data. We may use your contact to send booking / listing updates.</p>
+  <p><b>10. Privacy - Personal Info:</b> Your name, phone and listings are visible to other users so they can contact you about houses. We do NOT sell your data. We may use your contact to send booking / listing updates.</p>
+<p><b>10B. Privacy - Documents Uploaded:</b> If you upload documents for verification - e.g. National ID, passport, proof of ownership, title deed, lease agreement, or agent letter - those documents are PRIVATE and are NEVER shown to other users, tenants or landlords. Only Admin / Verification Team can see them, only to verify you are a real landlord / agent. We do NOT share, sell, post or forward your documents to anyone. Documents are stored securely and are only used for verification. You may request deletion of your documents after verification by contacting WhatsApp Support. Do NOT upload bank cards, PINs or passwords - we will never ask for them.</p>
+  <p><b>11. Removal & Termination:</b> We may remove any listing or ban any account without notice for false info, scam, abuse or breaking these Terms. No refund for Boost if banned for breaking Terms.</p>
+  <p><b>12. Liability:</b> You use the site at your own risk. We are not liable for loss, theft, damage, or disputes between landlord and tenant. Any agreement is between landlord and tenant only.</p>
+  <p><b>13. Changes:</b> We may update these Terms at any time. Continued use means you accept the new Terms.</p>
+  <p><b>14. Law:</b> These Terms are governed by the laws of Zimbabwe.</p>
+  <p><b>15. Contact:</b> For help, scams or complaints, contact us via WhatsApp Support on the site.</p>
+</div>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:13px;margin:14px 0">
+      <input type="checkbox" id="forceAgreeCheck" onchange="document.getElementById('forceAgreeBtn').disabled=!this.checked">
+      <span>I have read and agree to the Terms & Conditions</span>
+    </label>
+    <button id="forceAgreeBtn" disabled onclick="document.getElementById('forceTerms').style.display='none';document.body.style.overflow='auto';sessionStorage.setItem('al_agreed','1')" style="width:100%;background:#16A34A;color:white;border:none;padding:14px;border-radius:10px;font-weight:800;font-size:15px;cursor:pointer;opacity:0.5">I AGREE - ENTER SITE</button>
+    <p style="font-size:11px;color:#94A3B8;text-align:center;margin:10px 0 0">You must agree to use Accommodation Link</p>
+  </div>
+</div>
+<script>
+// Show on every fresh open, hide if already agreed in this session
+if(sessionStorage.getItem('al_agreed')==='1'){
+  document.getElementById('forceTerms').style.display='none';
+} else {
+  document.body.style.overflow='hidden';
+}
+// Enable button colour when checked
+document.getElementById('forceAgreeCheck').addEventListener('change', function(){
+  var btn=document.getElementById('forceAgreeBtn');
+  btn.style.opacity=this.checked?'1':'0.5';
+});
+</script>
 <header>
   <a href="/" class="logo">Accommodation&nbsp;Link</a>
   <nav>
-    <a href="/">Browse</a>
-    <a href="/transport">Transport</a>
-    <a href="/saved">Saved</a>
+    <a href="/">Browse</a><a href="/saved">Saved</a>
     {% if current_user %}
       {% if current_user.role == 'admin' %}<a href="/admin">Admin</a>
-      {% else %}<a href="/dashboard">Dashboard</a>{% endif %}
+      {% else %}<a href="/dashboard">Dashboard</a><a href="/dashboard/messages">Messages{% if unread_count %}<span class="dot"></span>{% endif %}</a>{% endif %}
       <a href="/logout">Logout ({{ current_user.full_name }})</a>
-    {% else %}
-      <a href="/login">Login</a><a href="/register">Register</a>
-    {% endif %}
+    {% else %}<a href="/login">Login</a><a href="/register">Register</a>{% endif %}
     <a href="https://wa.me/{{ get_setting('whatsapp_support_number') }}" target="_blank" class="btn wa sm">💬 Support</a>
   </nav>
 </header>
@@ -515,117 +358,95 @@ footer em{color:var(--gold)}
 {% endwith %}
 {% block content %}{% endblock %}
 </main>
-<footer><em>{{ get_setting('site_credit') }}</em> &nbsp;·&nbsp; <a href="/about-developer" style="color:#d6d1c2">About the developer</a><br>
-<small>DISCLAIMER: Advertising only. We do NOT collect rent. VIEW Before You Pay. · <a href="/terms" style="color:#d6d1c2">Terms</a> · <a href="/privacy" style="color:#d6d1c2">Privacy</a></small>
-</footer>
+<footer><em>{{ get_setting('site_credit') }}</em> &nbsp;&nbsp; <a href="/about-developer">About the developer</a><br><br><p style="font-size:12px; color:#d6d1c2;">DISCLAIMER: Accommodation Link is advertising only. We do NOT collect rent. VIEW Before You Pay.<br><a href="/terms">Terms & Conditions</a> | <a href="/privacy">Privacy Policy</a></p></footer>
 </body></html>
 """
+@app.route('/terms')
+def terms():
+    content = """
+    <h2>Terms & Conditions - Accommodation Link</h2>
+    <p><b>Last updated:</b> 21 Nov 2026</p>
+    <h3>1. DISCLAIMER</h3>
+    <p>Accommodation Link is advertising only. We do NOT own properties, we do NOT collect rent. Any rent agreement is between Tenant and Landlord.</p>
+    <p style="color:red; font-weight:bold;">VIEW BEFORE YOU PAY - Never send money before you have viewed the property. We are NOT liable if you pay without viewing.</p>
+    <h3>2. Verification Documents</h3>
+    <p>Title Deed / Agent Licence is for verification ONLY. It is NEVER shown to public. Tenants only see Verified Badge.</p>
+    <p>By ticking I Agree, you give consent under Cyber and Data Protection Act [Chapter 12:07] for verification only. You can ask for deletion anytime via WhatsApp, we delete within 7 days. We do NOT sell your data.</p>
+    <h3>3. Scam Reports</h3>
+    <p>Tenants can Report Scam. Reported listings are hidden while Admin investigates.</p>
+    <p><a href="/">Back to Home</a></p>
+    """
+    return render_template_string(BASE_HTML.replace("{% block content %}{% endblock %}", content))
 
-
-def render_page(html, **kwargs):
-    return render_template_string(BASE_HTML.replace("{% block content %}{% endblock %}", html), **kwargs)
-
-
+@app.route('/privacy')
+def privacy():
+    return terms()
 @app.context_processor
 def inject():
     u = current_user()
     uc = 0
-    if u and u["role"] in ("agent","landlord","lodge"):
+    if u and u["role"] in ("agent", "landlord"):
         uc = q("SELECT COUNT(*) c FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.agent_id=? AND m.sender='tenant' AND m.read_at IS NULL", (u["id"],), one=True)["c"]
-    return dict(current_user=u, get_setting=get_setting, unread_count=uc,
-                wa_number=wa_number, tel_number=tel_number,
-                price_label=price_label, wa_listing_link=wa_listing_link,
-                PERIOD_MAP=PERIOD_MAP)
+    return dict(current_user=u, get_setting=get_setting, unread_count=uc, wa_number=wa_number, tel_number=tel_number)
 
+# Helper to render pages cleanly without 'block defined twice'
+def render_page(html, **kwargs):
+    return render_template_string(BASE_HTML.replace("{% block content %}{% endblock %}", html), **kwargs)
 
-def tab_bar(role, active):
-    tabs = {
-        "admin": [("/admin","Dashboard"),("/admin/verifications","Verifications"),
-                  ("/admin/payments","Payments"),("/admin/listings","Listings"),
-                  ("/admin/users","Users"),("/admin/transport","Transport"),
-                  ("/admin/durations","Durations"),("/admin/settings","Settings")],
-        "landlord": [("/dashboard","Dashboard"),("/dashboard/listings","My Listings"),
-                     ("/listing/new","New Listing"),("/dashboard/messages","Messages"),
-                     ("/subscription","Subscription"),("/verify","Verification")],
-        "agent": [("/dashboard","Dashboard"),("/dashboard/listings","My Listings"),
-                  ("/listing/new","New Listing"),("/dashboard/messages","Messages"),
-                  ("/subscription","Subscription"),("/verify","Verification")],
-        "lodge": [("/dashboard","Dashboard"),("/dashboard/listings","My Lodges"),
-                  ("/listing/new","New Lodge"),("/dashboard/messages","Messages"),
-                  ("/verify","Verification")],
-        "transport": [("/dashboard","Dashboard"),("/transport/my","My Vehicle"),
-                      ("/transport/requests","Requests"),("/dashboard/messages","Messages"),
-                      ("/verify","Verification")],
-    }.get(role, [])
-    out = '<div class="tabs">'
-    for url, label in tabs:
-        cls = "active" if url == active else ""
-        out += f'<a class="{cls}" href="{url}">{label}</a>'
-    out += "</div>"
-    return out
-
-
-# =============================================================
-# PUBLIC
-# =============================================================
+# ================= PUBLIC =================
 @app.route("/")
 def home():
     expire_old_boosts()
     a = request.args
-    sql = ("SELECT l.*, u.verified_badge FROM listings l JOIN users u ON u.id=l.user_id "
-           "WHERE l.status='active' AND u.blacklisted=0")
+    sql = """SELECT l.*, u.verified_badge FROM listings l JOIN users u ON u.id=l.user_id WHERE l.status='active' AND u.blacklisted=0"""
     args = []
     if a.get("city"): sql += " AND lower(l.city)=?"; args.append(a["city"].lower())
     if a.get("suburb"): sql += " AND lower(l.suburb) LIKE ?"; args.append(f"%{a['suburb'].lower()}%")
-    if a.get("category"): sql += " AND l.category=?"; args.append(a["category"])
+    if a.get("type"): sql += " AND l.type=?"; args.append(a["type"])
     if a.get("min_price", type=float) is not None: sql += " AND l.price>=?"; args.append(a["min_price"])
     if a.get("max_price", type=float) is not None: sql += " AND l.price<=?"; args.append(a["max_price"])
     if a.get("rooms", type=int) is not None: sql += " AND l.rooms>=?"; args.append(a["rooms"])
-    sql += " ORDER BY l.is_featured DESC, (l.views + l.clicks*2) DESC, l.created_at DESC"
+    order = {"new": "l.created_at DESC", "price_asc": "l.price ASC", "price_desc": "l.price DESC"}.get(a.get("sort", ""), "(l.views + l.clicks*2) DESC, l.created_at DESC")
+    sql += " ORDER BY l.is_featured DESC, " + order
     listings = q(sql, args)
     cities = [r["city"] for r in q("SELECT DISTINCT city FROM listings WHERE status='active' ORDER BY city")]
     return render_page("""
     <div class="hero">
       <h1>Accommodation <em>Link</em> — Find your next home in Zimbabwe</h1>
+      <div class="muted" style="color:#eae6da">Rentals · Houses for sale · Shops · Gweru &amp; beyond</div>
       <form class="searchbar" method="get">
         <input name="city" placeholder="City" value="{{ request.args.city or '' }}" list="cl">
         <datalist id="cl">{% for c in cities %}<option value="{{ c }}">{% endfor %}</datalist>
         <input name="suburb" placeholder="Suburb" value="{{ request.args.suburb or '' }}">
-        <select name="category">
-          <option value="">Any category</option>
-          <option value="house_rent" {{ 'selected' if request.args.category=='house_rent' }}>House — Rent</option>
-          <option value="house_sale" {{ 'selected' if request.args.category=='house_sale' }}>House — Sale</option>
-          <option value="shop_rent" {{ 'selected' if request.args.category=='shop_rent' }}>Shop — Rent</option>
-          <option value="shop_sale" {{ 'selected' if request.args.category=='shop_sale' }}>Shop — Sale</option>
-          <option value="stand_sale" {{ 'selected' if request.args.category=='stand_sale' }}>Stand — Sale</option>
-          <option value="lodge" {{ 'selected' if request.args.category=='lodge' }}>Lodge</option>
-        </select>
+        <select name="type"><option value="">Any type</option>
+          <option value="rent" {{ 'selected' if request.args.type=='rent' }}>For rent</option>
+          <option value="sale" {{ 'selected' if request.args.type=='sale' }}>For sale</option>
+          <option value="shop" {{ 'selected' if request.args.type=='shop' }}>Shop</option></select>
         <input name="min_price" type="number" placeholder="Min price" value="{{ request.args.min_price or '' }}">
         <input name="max_price" type="number" placeholder="Max price" value="{{ request.args.max_price or '' }}">
         <input name="rooms" type="number" placeholder="Min rooms" value="{{ request.args.rooms or '' }}">
+        <select name="sort"><option value="">Sort: Popular</option>
+          <option value="new" {{ 'selected' if request.args.sort=='new' }}>Newest</option>
+          <option value="price_asc" {{ 'selected' if request.args.sort=='price_asc' }}>Price: low to high</option>
+          <option value="price_desc" {{ 'selected' if request.args.sort=='price_desc' }}>Price: high to low</option></select>
         <button class="btn">Search</button>
       </form>
     </div>
     <h2>🔥 Trending / Latest</h2>
     <div class="grid">
       {% for l in listings %}
-      <div class="listing">
-        <a href="/listing/{{ l.id }}"><img src="/photo_of/{{ l.id }}"></a>
+      <a class="listing" href="/listing/{{ l.id }}">
+        <img src="/photo_of/{{ l.id }}" alt="">
         <div class="body">
-          <div class="price">{{ price_label(l) }}</div>
+          <div class="price">{{ l.currency }} {{ '%.2f'|format(l.price) }}</div>
           <div style="font-weight:700;margin:4px 0">{{ l.title }}</div>
-          <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }}</div>
+          <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }} · {{ l.rooms or '-' }} rooms</div>
           {% if l.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}
-          {% if l.is_featured %}<span class="badge ok">★ Featured</span>{% endif %}
-          <div style="margin-top:8px">
-            <a class="btn wa sm" target="_blank" href="{{ wa_listing_link(l) }}">💬 WhatsApp</a>
-          </div>
-        </div>
-      </div>
+          {% if l.is_featured %}<span class="badge featured">★ Featured</span>{% endif %}<span class="muted"> · {{ l.views }} views</span>
+        </div></a>
       {% else %}<p class="muted">No listings yet.</p>{% endfor %}
     </div>
     """, listings=listings, cities=cities)
-
 
 @app.route("/photo_of/<int:lid>")
 def photo_of(lid):
@@ -633,109 +454,82 @@ def photo_of(lid):
     if not r: abort(404)
     return redirect(f"/uploads/{r['url']}")
 
-
 @app.route("/listing/<int:lid>")
 def listing_detail(lid):
-    l = q("SELECT l.*, u.verified_badge, u.full_name AS agent_name, u.role AS agent_role, u.id AS aid "
-          "FROM listings l JOIN users u ON u.id=l.user_id WHERE l.id=?", (lid,), one=True)
+    l = q("SELECT l.*, u.verified_badge, u.full_name AS agent_name, u.role AS agent_role, u.id AS aid FROM listings l JOIN users u ON u.id=l.user_id WHERE l.id=?", (lid,), one=True)
     u = current_user()
     if not l: abort(404)
-    if l["status"] not in ("active","expired") and not (u and u["role"] == "admin"): abort(404)
+    if l["status"] not in ("active", "expired", "taken") and not (u and u["role"] == "admin"):
+        abort(404)
     photos = q("SELECT * FROM listing_photos WHERE listing_id=? ORDER BY sort_order", (lid,))
+    similar = q("SELECT * FROM listings WHERE status='active' AND city=? AND type=? AND id!=? ORDER BY is_featured DESC, views DESC LIMIT 4", (l["city"], l["type"], lid))
     ex("UPDATE listings SET views=views+1 WHERE id=?", (lid,))
-    transports = []
-    if l["category"] in ("house_rent","house_sale","shop_rent","shop_sale","stand_sale"):
-        types = ("truck","mover","taxi","mixed")
-        transports = q(f"SELECT * FROM transport_providers WHERE city=? AND blacklisted=0 "
-                       f"AND provider_type IN ({','.join(['?']*len(types))}) LIMIT 4",
-                       (l["city"], *types))
     return render_page("""
     <div class="card">
+      {% if l.status == 'taken' %}<div class="warn">🔒 This property has been taken / is no longer available.</div>{% elif l.status == 'expired' %}<div class="warn">⏰ This listing has expired — it may no longer be available.</div>{% endif %}
       <h1>{{ l.title }}</h1>
-      <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }} · {{ l.category|replace('_',' ')|title }} · {{ l.rooms or '-' }} rooms · by <a href="/agent/{{ l.aid }}">{{ l.agent_name }}</a></div>
-      <div class="price" style="font-size:24px;margin:8px 0">{{ price_label(l) }}</div>
-      {% if l.category=='stand_sale' %}
-        <p class="muted">Area: {{ l.area_sqm or '—' }} m² · Zoning: {{ l.zoning or '—' }} · Title: {{ l.title_deed_status or '—' }} · Access: {{ l.road_access or '—' }}</p>
-        {% if l.price_per_sqm %}<p class="muted">≈ USD {{ '%.2f'|format(l.price_per_sqm) }} / m²</p>{% endif %}
-      {% endif %}
-      {% if l.category=='lodge' %}
-        <p class="muted">Type: {{ l.lodging_kind or '—' }} · ★ {{ l.star_rating or '—' }} · Guests: {{ l.max_guests or '—' }} · Beds: {{ l.beds or '—' }} · Bedrooms: {{ l.bedrooms or '—' }} · Bathrooms: {{ l.bathrooms or '—' }}</p>
-        <p class="muted">Check-in {{ l.checkin_time or '—' }} · Check-out {{ l.checkout_time or '—' }}</p>
-        {% if l.rate_per_week or l.rate_per_month %}<p class="muted">Rates: {% if l.rate_per_night %}USD {{ l.rate_per_night }}/night · {% endif %}{% if l.rate_per_week %}USD {{ l.rate_per_week }}/week · {% endif %}{% if l.rate_per_month %}USD {{ l.rate_per_month }}/month{% endif %}</p>{% endif %}
-        <p class="muted">Amenities:
-          {% for k in ['wifi','pool','restaurant','parking','ac','dstv','breakfast','gym','laundry'] %}
-            {% if l['has_' + k] %}✅ {{ k }} {% endif %}
-          {% endfor %}
-        </p>
-        {% if l.policies %}<p><b>Policies:</b> {{ l.policies }}</p>{% endif %}
-        {% if l.nearby_attractions %}<p><b>Nearby:</b> {{ l.nearby_attractions }}</p>{% endif %}
-      {% endif %}
+      <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }} · {{ l.type|upper }} · {{ l.rooms or '-' }} rooms · by <a href="/agent/{{ l.aid }}">{{ l.agent_name }}</a></div>
+      <div class="price" style="font-size:24px;margin:8px 0">{{ l.currency }} {{ '%.2f'|format(l.price) }}</div>
       {% if l.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}
       <div class="grid" style="margin-top:14px">{% for p in photos %}<img src="/uploads/{{ p.url }}" style="width:100%;border-radius:8px;max-height:340px;object-fit:cover">{% endfor %}</div>
       <p style="margin-top:14px;white-space:pre-wrap">{{ l.description or '' }}</p>
       {% if l.amenities %}<p><b>Amenities:</b> {{ l.amenities }}</p>{% endif %}
+      {% if l.lat and l.lng %}<p><b>Map:</b> <a target="_blank" href="https://www.google.com/maps?q={{ l.lat }},{{ l.lng }}">Open in Google Maps ({{ l.lat }}, {{ l.lng }})</a></p>{% endif %}
       <div class="row" style="margin-top:14px">
-        <a class="btn wa" target="_blank" href="{{ wa_listing_link(l) }}">💬 WhatsApp</a>
-        <a class="btn call" href="tel:{{ tel_number(l.contact_phone) }}">📞 Call</a>
+       <a class="btn wa" target="_blank" onclick="fetch('/listing/{{ l.id }}/track_click',{method:'POST'})" href="https://wa.me/{{ wa_number(l.contact_phone) }}?text=Hi%2C%20I%20saw%20your%20house%20in%20{{ l.suburb }}%2C%20{{ l.city }}%20on%20Accommodation%20Link.%20Details%3A%20{{ l.rooms }}%20Bedroom%20{{ l.type }}%20-%20{{ l.currency }}%20{{ '%.2f'|format(l.price) }}%2Fmonth.%20Is%20it%20still%20available%3F%20Can%20I%20view%3F">💬 WhatsApp</a>
+        <a class="btn call" href="tel:{{ tel_number(l.contact_phone) }}" onclick="fetch('/listing/{{ l.id }}/track_click',{method:'POST'})">📞 Call</a>
+        <button class="btn sec" onclick="document.getElementById('msgModal').style.display='flex'">✉ Message</button>
         <button class="btn sec" onclick="saveFav({{ l.id }})">❤ Save</button>
-        {% if l.category in ['house_rent','house_sale','shop_rent','shop_sale','stand_sale'] %}
-          <a class="btn sec" href="/transport/request?city={{ l.city }}&linked={{ l.id }}">🚚 Need a truck?</a>
-        {% endif %}
+        <a class="btn sec" target="_blank" href="https://wa.me/?text={{ (l.title ~ ' - ' ~ l.currency ~ ' ' ~ ('%.2f'|format(l.price)) ~ ' in ' ~ l.city ~ ' ' ~ request.url)|urlencode }}">📤 Share</a>
+        <button class="btn danger" onclick="document.getElementById('reportBox').style.display='block'">⚠ Report</button>
       </div>
-      {% if l.category == 'lodge' %}
-        <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
-          <h3>Booking enquiry</h3>
-          <form method="post" action="/listing/{{ l.id }}/enquiry">
-            <div class="row">
-              <div><label>Check-in date</label><input type="date" name="check_in"></div>
-              <div><label>Check-out date</label><input type="date" name="check_out"></div>
-              <div><label>Guests</label><input type="number" name="guests" min="1"></div>
-            </div>
-            <label>Message</label><textarea name="body" rows="3" required></textarea>
-            <div style="margin-top:8px"><button class="btn">Send enquiry</button></div>
-          </form>
-        </div>
-      {% endif %}
-      {% if transports %}
-        <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
-          <h3>🚚 Transport near {{ l.city }}</h3>
-          {% for t in transports %}
-            <div class="card" style="padding:10px;margin-bottom:8px">
-              <b>{{ t.business_name }}</b> <span class="muted">· {{ t.provider_type }}</span>
-              {% if t.vehicle_summary %}<div class="muted">{{ t.vehicle_summary }}</div>{% endif %}
-              <a class="btn wa sm" target="_blank" href="https://wa.me/{{ wa_number(t.whatsapp or t.phone) }}">💬 WhatsApp</a>
-            </div>
-          {% endfor %}
-          <a href="/transport?city={{ l.city }}" class="muted">See all transport providers →</a>
-        </div>
-      {% endif %}
+      <div id="reportBox" style="display:none;margin-top:14px">
+        <form method="post" action="/report/{{ l.id }}">
+          <label>Reason</label><select name="reason"><option>Fake listing</option><option>Wrong price</option><option>Already taken</option><option>Scammer</option><option>Other</option></select>
+          <label>Note (optional)</label><textarea name="note" rows="2"></textarea>
+          <div style="margin-top:8px"><button class="btn">Submit report</button></div>
+        </form>
+      </div>
+    </div>
+    {% if similar %}<h2>Similar listings in {{ l.city }}</h2><div class="grid" style="margin-bottom:16px">
+      {% for s in similar %}<a class="listing" href="/listing/{{ s.id }}"><img src="/photo_of/{{ s.id }}" alt=""><div class="body"><div class="price">{{ s.currency }} {{ '%.2f'|format(s.price) }}</div><div style="font-weight:700">{{ s.title }}</div><div class="muted">📍 {{ s.suburb }}{% if s.suburb %}, {% endif %}{{ s.city }}</div></div></a>{% endfor %}
+    </div>{% endif %}
+    <div id="msgModal" class="modal-bg">
+      <div class="modal">
+        <h2>Send message to {{ l.agent_name }}</h2>
+        <div class="warn">⚠️ Never pay before viewing. Accommodation Link does not collect rent or deposits.</div>
+        <form method="post" action="/listing/{{ l.id }}/message">
+          <label>Your name (optional)</label><input name="tenant_name">
+          <label>Your phone (optional — enables WhatsApp nudges)</label><input name="tenant_phone">
+          <label>Your email (optional)</label><input name="tenant_email" type="email">
+          <label>Message</label><textarea name="body" rows="4" required></textarea>
+          <input type="text" name="hp" style="display:none" tabindex="-1" autocomplete="off">
+          <div style="margin-top:12px"><button class="btn">Send</button><button type="button" class="btn sec" onclick="document.getElementById('msgModal').style.display='none'">Cancel</button></div>
+        </form>
+      </div>
     </div>
     <script>
       function saveFav(id){ let s = JSON.parse(localStorage.getItem('al_saved')||'[]'); if(!s.includes(id)) s.push(id); localStorage.setItem('al_saved', JSON.stringify(s)); alert('Saved!'); }
     </script>
-    """, l=l, photos=photos, transports=transports)
+    """, l=l, photos=photos, similar=similar)
 
+@app.route("/listing/<int:lid>/track_click", methods=["POST"])
+def track_click(lid): ex("UPDATE listings SET clicks=clicks+1 WHERE id=?", (lid,)); return ("", 204)
 
-@app.route("/listing/<int:lid>/enquiry", methods=["POST"])
-def listing_enquiry(lid):
+@app.route("/listing/<int:lid>/message", methods=["POST"])
+def listing_message(lid):
+    if not rate_limit(f"msg:{request.remote_addr}", 3, 3600): flash("Too many messages. Try again in an hour.", "error"); return redirect(f"/listing/{lid}")
+    if request.form.get("hp"): abort(400)
     l = q("SELECT * FROM listings WHERE id=? AND status='active'", (lid,), one=True)
     if not l: abort(404)
-    if not rate_limit(f"enq:{request.remote_addr}", 5, 3600):
-        flash("Too many enquiries — try later.", "error"); return redirect(f"/listing/{lid}")
+    body = sanitize_text(request.form.get("body", ""))
+    if not body: flash("Message empty.", "error"); return redirect(f"/listing/{lid}")
     token = gen_token()
-    cid = ex("INSERT INTO conversations(token,listing_id,agent_id,tenant_name,tenant_phone,tenant_email) VALUES(?,?,?,?,?,?)",
-             (token, lid, l["user_id"], "", "", ""))
-    body = sanitize_text(request.form.get("body",""))
-    extras = []
-    if request.form.get("check_in"): extras.append(f"Check-in: {request.form['check_in']}")
-    if request.form.get("check_out"): extras.append(f"Check-out: {request.form['check_out']}")
-    if request.form.get("guests"): extras.append(f"Guests: {request.form['guests']}")
-    if extras: body = " | ".join(extras) + "\n\n" + body
+    cid = ex("INSERT INTO conversations(token,listing_id,agent_id,tenant_name,tenant_phone,tenant_email) VALUES(?,?,?,?,?,?)", (token, lid, l["user_id"], request.form.get("tenant_name", ""), request.form.get("tenant_phone", ""), request.form.get("tenant_email", "")))
     ex("INSERT INTO messages(conversation_id,sender,body) VALUES(?,?,?)", (cid, "tenant", body))
-    flash("Enquiry sent!"); return redirect(f"/chat/{token}")
+    flash("Message sent! Save this link to see replies."); return redirect(f"/chat/{token}")
 
-
-@app.route("/chat/<token>", methods=["GET","POST"])
+@app.route("/chat/<token>", methods=["GET", "POST"])
 def chat_guest(token):
     c = q("SELECT * FROM conversations WHERE token=?", (token,), one=True)
     if not c: abort(404)
@@ -743,7 +537,7 @@ def chat_guest(token):
     agent = q("SELECT * FROM users WHERE id=?", (c["agent_id"],), one=True)
     if request.method == "POST":
         if not rate_limit(f"chat:{request.remote_addr}", 30, 3600): flash("Slow down.", "error"); return redirect(f"/chat/{token}")
-        body = sanitize_text(request.form.get("body",""))
+        body = sanitize_text(request.form.get("body", ""))
         if body:
             ex("INSERT INTO messages(conversation_id,sender,body) VALUES(?,?,?)", (c["id"], "tenant", body))
             ex("UPDATE conversations SET last_activity=datetime('now') WHERE id=?", (c["id"],))
@@ -754,13 +548,15 @@ def chat_guest(token):
     <div class="card">
       <h1>Conversation with {{ agent.full_name }}</h1>
       <div class="muted">About: <a href="/listing/{{ l.id }}">{{ l.title }}</a></div>
+      <div class="warn" style="margin-top:10px">⚠️ Never pay before viewing. Accommodation Link does not collect rent or deposits.</div>
       <div class="chat-box" style="margin-top:10px">
         {% for m in msgs %}<div class="msg {{ m.sender }}">{{ m.body }}<span class="t">{{ m.sender|capitalize }} · {{ m.created_at }}</span></div>{% endfor %}
       </div>
-      <form method="post" style="margin-top:10px"><textarea name="body" rows="3" required></textarea><div style="margin-top:8px"><button class="btn">Reply</button></div></form>
+      <form method="post" style="margin-top:10px"><textarea name="body" rows="3" placeholder="Type your reply…" required></textarea><div style="margin-top:8px"><button class="btn">Reply</button></div></form>
+      <p class="muted" style="margin-top:10px">🔗 Bookmark this link to see replies. Or contact agent on <a href="https://wa.me/{{ wa_number(l.contact_phone) }}?text=Hi%2C%20re%3A%20{{ l.title|urlencode }}" target="_blank">WhatsApp</a>.</p>
     </div>
+    <script>setTimeout(()=>location.reload(), 20000);</script>
     """, c=c, l=l, agent=agent, msgs=msgs)
-
 
 @app.route("/agent/<int:aid>")
 def agent_profile(aid):
@@ -771,24 +567,14 @@ def agent_profile(aid):
     <div class="card">
       <h1>{{ u.full_name }} {% if u.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}</h1>
       <div class="muted">{{ u.role|capitalize }}{% if u.bio %} · {{ u.bio }}{% endif %}</div>
-      <div class="row" style="margin-top:10px">
-        <a class="btn wa" target="_blank" href="https://wa.me/{{ wa_number(u.phone) }}">💬 WhatsApp</a>
-        <a class="btn call" href="tel:{{ tel_number(u.phone) }}">📞 Call</a>
-      </div>
+      <div class="row" style="margin-top:10px"><a class="btn wa" target="_blank" href="https://wa.me/{{ wa_number(u.phone) }}">💬 WhatsApp</a><a class="btn call" href="tel:{{ tel_number(u.phone) }}">📞 Call</a></div>
     </div>
     <h2>Active listings ({{ listings|length }})</h2>
     <div class="grid">
-      {% for l in listings %}
-        <div class="listing"><a href="/listing/{{ l.id }}"><img src="/photo_of/{{ l.id }}"></a>
-          <div class="body"><div class="price">{{ price_label(l) }}</div>
-            <div style="font-weight:700">{{ l.title }}</div>
-            <div class="muted">📍 {{ l.suburb }}, {{ l.city }}</div>
-            <a class="btn wa sm" target="_blank" href="{{ wa_listing_link(l) }}">💬 WhatsApp</a>
-          </div></div>
-      {% else %}<p class="muted">No listings.</p>{% endfor %}
+      {% for l in listings %}<a class="listing" href="/listing/{{ l.id }}"><img src="/photo_of/{{ l.id }}"><div class="body"><div class="price">{{ l.currency }} {{ '%.2f'|format(l.price) }}</div><div style="font-weight:700">{{ l.title }}</div><div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }}</div></div></a>
+      {% else %}<p class="muted">No active listings.</p>{% endfor %}
     </div>
     """, u=u, listings=listings)
-
 
 @app.route("/about-developer")
 def about_developer():
@@ -796,649 +582,243 @@ def about_developer():
     <div class="card">
       <h1>About the developer</h1>
       <p><b>{{ get_setting('developer_name') }}</b></p>
-      <div class="row" style="margin-top:10px">
-        <a class="btn wa" target="_blank" href="https://wa.me/{{ get_setting('developer_whatsapp') }}">💬 WhatsApp</a>
-        <a class="btn call" href="tel:{{ tel_number(get_setting('developer_whatsapp')) }}">📞 Call</a>
-        <a class="btn sec" href="mailto:{{ get_setting('developer_email') }}">✉️ Email</a>
-      </div>
+      <p class="muted">Designer &amp; developer of Accommodation Link.</p>
+      <p>Need a custom website, bug fix, or integration? Get in touch:</p>
+      <div class="row" style="margin-top:10px"><a class="btn wa" target="_blank" href="https://wa.me/{{ get_setting('developer_whatsapp') }}">💬 WhatsApp</a><a class="btn call" href="tel:{{ tel_number(get_setting('developer_whatsapp')) }}">📞 Call</a><a class="btn sec" href="mailto:{{ get_setting('developer_email') }}">✉️ Email</a></div>
     </div>
     """)
-
-
-@app.route("/terms")
-def terms():
-    content = """
-    <h2>Terms & Conditions</h2>
-    <p><b>Advertising only.</b> Accommodation Link does not own properties, does not collect rent, and is not a party to any rental agreement.</p>
-    <p style="color:red;font-weight:bold">VIEW BEFORE YOU PAY. Never send money before viewing.</p>
-    <h3>Verification & selfie</h3>
-    <p>Landlords, agents, lodges and transport providers upload a National ID and a selfie so we can confirm that the account matches the ID document. Facial images are used <b>only</b> for this verification. They are never shown to other users, never sold, and can be deleted on request within 7 days.</p>
-    <p>Admin may also manually review every submission. Auto-match is advisory only — it never overrides human review.</p>
-    <h3>Documents</h3>
-    <p>Title deeds, agent licences, lodge registrations and vehicle papers are private — visible only to Admin/Verification Team.</p>
-    <p><a href="/">Back to Home</a></p>
-    """
-    return render_page(content)
-
-@app.route("/privacy")
-def privacy():
-    return terms()
-
 
 @app.route("/saved")
 def saved():
     return render_page("""
-    <h1>Saved listings</h1><p class="muted">Saved on this device.</p>
-    <div id="out" class="grid"></div>
+    <h1>Saved listings</h1><p class="muted">Saved locally on this device.</p><div id="out" class="grid"></div>
     <script>
-    (async()=>{
-      let ids = JSON.parse(localStorage.getItem('al_saved')||'[]');
-      let out = document.getElementById('out');
-      if(!ids.length){ out.innerHTML='<p class="muted">Nothing saved.</p>'; return; }
-      for(const id of ids){
-        try{ const r = await fetch('/api/listing/'+id); if(!r.ok) continue; const l = await r.json();
-          out.innerHTML += `<div class="listing"><a href="/listing/${l.id}"><img src="/photo_of/${l.id}"></a><div class="body"><div class="price">${l.price_label}</div><div style="font-weight:700">${l.title}</div><div class="muted">📍 ${l.suburb||''}, ${l.city}</div><a class="btn wa sm" target="_blank" href="${l.wa_link}">💬 WhatsApp</a></div></div>`;
-        }catch(e){}
-      }
+    (async()=>{ let ids = JSON.parse(localStorage.getItem('al_saved')||'[]'); let out = document.getElementById('out'); if(ids.length===0){out.innerHTML='<p class="muted">No saved listings yet.</p>';return;}
+      for(const id of ids){ try{ const r = await fetch('/api/listing/'+id); if(!r.ok) continue; const l = await r.json();
+          out.innerHTML += `<a class="listing" href="/listing/${l.id}"><img src="/photo_of/${l.id}"><div class="body"><div class="price">${l.currency} ${l.price}</div><div style="font-weight:700">${l.title}</div><div class="muted">📍 ${l.suburb||''}, ${l.city}</div></div></a>`; }catch(e){} }
     })();
     </script>
     """)
-
 
 @app.route("/api/listing/<int:lid>")
 def api_listing(lid):
     l = q("SELECT * FROM listings WHERE id=? AND status IN ('active','expired')", (lid,), one=True)
     if not l: abort(404)
-    d = dict(l)
-    d["price_label"] = price_label(l)
-    d["wa_link"] = wa_listing_link(l)
-    return jsonify(d)
-
+    return jsonify(dict(l))
 
 @app.route("/report/<int:lid>", methods=["POST"])
 def report_listing(lid):
-    if not q("SELECT 1 FROM listings WHERE id=?", (lid,), one=True): abort(404)
+    l = q("SELECT id FROM listings WHERE id=?", (lid,), one=True)
+    if not l: abort(404)
     ip = request.remote_addr or ""
-    if q("SELECT 1 FROM reports WHERE listing_id=? AND reporter_ip=? AND status='open'", (lid, ip), one=True):
-        flash("Already reported.", "error"); return redirect(f"/listing/{lid}")
-    ex("INSERT INTO reports(listing_id,reason,note,reporter_ip) VALUES(?,?,?,?)",
-       (lid, request.form.get("reason","Other"), request.form.get("note",""), ip))
+    if q("SELECT 1 FROM reports WHERE listing_id=? AND reporter_ip=? AND status='open'", (lid, ip), one=True): flash("Already reported.", "error"); return redirect(f"/listing/{lid}")
+    ex("INSERT INTO reports(listing_id,reason,note,reporter_ip) VALUES(?,?,?,?)", (lid, request.form.get("reason", "Other"), request.form.get("note", ""), ip))
     flash("Thanks — our team will review."); return redirect(f"/listing/{lid}")
 
-
-# =============================================================
-# AUTH + KYC
-# =============================================================
-@app.route("/register", methods=["GET","POST"])
+# ================= AUTH =================
+@app.route("/register", methods=["GET", "POST"])
 def register():
     if request.method == "POST":
         role = request.form.get("role")
-        if role not in ("landlord","agent","lodge","transport"):
-            flash("Choose a role.", "error"); return redirect("/register")
-        name = request.form.get("full_name","").strip()
-        email = request.form.get("email","").strip().lower()
-        phone = request.form.get("phone","").strip()
-        nid = request.form.get("national_id_number","").strip().upper()
-        pw = request.form.get("password","")
-        if not (name and email and phone and pw):
-            flash("All fields required.", "error"); return redirect("/register")
-        if not validate_zw_id(nid):
-            flash("National ID must be in ZW format (e.g. 63-1234567-A-00).", "error"); return redirect("/register")
-        if q("SELECT 1 FROM users WHERE email=? OR phone=?", (email, phone), one=True):
-            flash("Email or phone already registered.", "error"); return redirect("/register")
-        uid = ex("INSERT INTO users(role,full_name,email,phone,national_id_number,password_hash,verification_status) "
-                 "VALUES(?,?,?,?,?,?,'pending')",
-                 (role, name, email, phone, nid, generate_password_hash(pw)))
-        session["uid"] = uid
-        flash("Registered. Now upload your verification documents.")
-        return redirect("/verify")
+        if role not in ("landlord", "agent"): flash("Choose Landlord or Agent.", "error"); return redirect("/register")
+        name, email, phone, pw = request.form.get("full_name", "").strip(), request.form.get("email", "").strip().lower(), request.form.get("phone", "").strip(), request.form.get("password", "")
+        if not (name and email and phone and pw): flash("All fields required.", "error"); return redirect("/register")
+        if q("SELECT 1 FROM users WHERE email=? OR phone=?", (email, phone), one=True): flash("Email or phone already registered.", "error"); return redirect("/register")
+        uid = ex("INSERT INTO users(role,full_name,email,phone,password_hash,verification_status) VALUES(?,?,?,?,?,'pending')", (role, name, email, phone, generate_password_hash(pw)))
+        session["uid"] = uid; flash("Registered. Upload verification docs."); return redirect("/verify")
     return render_page("""
-    <div class="card" style="max-width:560px;margin:0 auto">
+    <div class="card" style="max-width:520px;margin:0 auto">
       <h1>Create account</h1>
       <form method="post">
-        <label>I am a</label>
-        <select name="role" required>
-          <option value="landlord">Landlord</option>
-          <option value="agent">Agent</option>
-          <option value="lodge">Lodge / Guesthouse</option>
-          <option value="transport">Transport provider</option>
-        </select>
-        <label>Full name</label><input name="full_name" required>
-        <label>Email</label><input name="email" type="email" required>
-        <label>Phone</label><input name="phone" required>
-        <label>National ID number (ZW)</label>
-        <input name="national_id_number" placeholder="63-1234567-A-00" required>
-        <label>Password</label><input name="password" type="password" required>
+        <label>I am a</label><select name="role"><option value="landlord">Landlord</option><option value="agent">Agent</option></select>
+        <label>Full name</label><input name="full_name" required><label>Email</label><input name="email" type="email" required>
+        <label>Phone</label><input name="phone" required><label>Password</label><input name="password" type="password" required>
         <div style="margin-top:12px"><button class="btn">Register</button></div>
       </form>
-      <p class="muted" style="margin-top:10px">Have an account? <a href="/login">Login</a></p>
+      <p class="muted" style="margin-top:10px">Already registered? <a href="/login">Login</a></p>
     </div>
     """)
 
-
-@app.route("/login", methods=["GET","POST"])
+@app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        email = request.form.get("email","").strip().lower()
-        pw = request.form.get("password","")
+        email, pw = request.form.get("email", "").strip().lower(), request.form.get("password", "")
         u = q("SELECT * FROM users WHERE email=?", (email,), one=True)
         if u and check_password_hash(u["password_hash"], pw):
             if u["blacklisted"]: flash("Account suspended.", "error"); return redirect("/login")
-            session["uid"] = u["id"]
-            return redirect("/admin" if u["role"] == "admin" else "/dashboard")
+            session["uid"] = u["id"]; return redirect("/admin" if u["role"] == "admin" else "/dashboard")
         flash("Invalid credentials.", "error")
     return render_page("""
     <div class="card" style="max-width:420px;margin:0 auto">
       <h1>Login</h1>
-      <form method="post">
-        <label>Email</label><input name="email" type="email" required>
-        <label>Password</label><input name="password" type="password" required>
-        <div style="margin-top:12px"><button class="btn">Login</button></div>
-      </form>
+      <form method="post"><label>Email</label><input name="email" type="email" required><label>Password</label><input name="password" type="password" required><div style="margin-top:12px"><button class="btn">Login</button></div></form>
     </div>
     """)
-
 
 @app.route("/logout")
 def logout(): session.clear(); return redirect("/")
 
-
-@app.route("/verify", methods=["GET","POST"])
+# ================= AGENT =================
+@app.route("/verify", methods=["GET", "POST"])
 @login_required()
 def verify():
     u = current_user()
     if u["role"] == "admin": return redirect("/admin")
     if request.method == "POST":
-        id_doc = save_upload(request.files.get("id_doc"), "id")
-        selfie = save_upload(request.files.get("selfie"), "selfie")
-        if not id_doc or not selfie:
-            flash("National ID and selfie are required.", "error"); return redirect("/verify")
-        role = u["role"]
-        td = lic = lodge_lic = vreg = vlic = None
-        vmake = vmodel = vplate = vcap = None
-        if role == "landlord":
-            td = save_upload(request.files.get("title_deed"), "td")
-            if not td: flash("Title deed required for landlords.", "error"); return redirect("/verify")
-        elif role == "agent":
-            lic = save_upload(request.files.get("license"), "lic")
-            if not lic: flash("Agent license required.", "error"); return redirect("/verify")
-        elif role == "lodge":
-            lodge_lic = save_upload(request.files.get("lodge_license"), "lodge")
-            if not lodge_lic: flash("Lodge / business registration required.", "error"); return redirect("/verify")
-        elif role == "transport":
-            vreg = save_upload(request.files.get("vehicle_reg"), "vreg")
-            vlic = save_upload(request.files.get("vehicle_licence"), "vlic")
-            if not vreg or not vlic: flash("Vehicle registration & licence required.", "error"); return redirect("/verify")
-            vmake = request.form.get("vehicle_make","")
-            vmodel = request.form.get("vehicle_model","")
-            vplate = request.form.get("vehicle_plate","")
-            vcap = request.form.get("vehicle_capacity","")
-
-        score, status = face_verify(
-            os.path.join(UPLOAD_DIR, selfie),
-            os.path.join(UPLOAD_DIR, id_doc),
-            float(get_setting("face_match_threshold","0.75"))
-        )
-        ex("""INSERT INTO verifications(
-              user_id, role_snapshot, id_doc_url, selfie_url,
-              face_match_score, face_match_status,
-              title_deed_url, agent_license_url, lodge_license_url,
-              vehicle_reg_url, vehicle_licence_url,
-              vehicle_make, vehicle_model, vehicle_plate, vehicle_capacity,
-              status)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')""",
-           (u["id"], role, id_doc, selfie, score, status, td, lic, lodge_lic, vreg, vlic,
-            vmake, vmodel, vplate, vcap))
-        ex("UPDATE users SET verification_status='pending' WHERE id=?", (u["id"],))
-        flash("Submitted for review. You'll be notified once verified.")
-        return redirect("/dashboard")
-    return render_page(tab_bar(u["role"], "/verify") + """
+        id_doc, td, lic = save_upload(request.files.get("id_doc"), "id"), save_upload(request.files.get("title_deed"), "td"), save_upload(request.files.get("license"), "lic")
+        if not id_doc: flash("National ID required.", "error"); return redirect("/verify")
+        if u["role"] == "landlord" and not td: flash("Title deed required.", "error"); return redirect("/verify")
+        if u["role"] == "agent" and not lic: flash("Agent license required.", "error"); return redirect("/verify")
+        ex("INSERT INTO verifications(user_id,id_doc_url,title_deed_url,agent_license_url,status) VALUES(?,?,?,?,'pending')", (u["id"], id_doc, td, lic))
+        ex("UPDATE users SET verification_status='pending' WHERE id=?", (u["id"],)); flash("Submitted."); return redirect("/dashboard")
+    return render_page("""
     <div class="card">
-      <h1>Verify your account</h1>
-      <p class="muted">Status: <b>{{ u.verification_status }}</b></p>
-      <p class="muted">Your ID, selfie and documents are <b>private</b> — only Admin reviews them.</p>
+      <h1>Verify your account</h1><p class="muted">Status: <b>{{ u.verification_status }}</b></p>
       <form method="post" enctype="multipart/form-data">
-        <label>National ID document (photo/PDF)</label><input type="file" name="id_doc" required accept="image/*,application/pdf">
-        <label>Selfie (clear face photo)</label><input type="file" name="selfie" required accept="image/*" capture="user">
-        {% if u.role == 'landlord' %}
-          <label>Title deed</label><input type="file" name="title_deed" required>
-        {% elif u.role == 'agent' %}
-          <label>Agent license</label><input type="file" name="license" required>
-        {% elif u.role == 'lodge' %}
-          <label>Lodge / business registration</label><input type="file" name="lodge_license" required>
-        {% elif u.role == 'transport' %}
-          <label>Vehicle registration</label><input type="file" name="vehicle_reg" required>
-          <label>Vehicle licence</label><input type="file" name="vehicle_licence" required>
-          <div class="row">
-            <div><label>Make</label><input name="vehicle_make"></div>
-            <div><label>Model</label><input name="vehicle_model"></div>
-            <div><label>Plate</label><input name="vehicle_plate"></div>
-            <div><label>Capacity</label><input name="vehicle_capacity" placeholder="e.g. 1.5t / 14 seats"></div>
-          </div>
-        {% endif %}
+        <label>National ID</label><input type="file" name="id_doc" required>
+        {% if u.role=='landlord' %}<label>Title deed</label><input type="file" name="title_deed" required>{% else %}<label>Agent license</label><input type="file" name="license" required>{% endif %}
         <div style="margin-top:12px"><button class="btn">Submit</button></div>
       </form>
     </div>
     """, u=u)
 
-
-# =============================================================
-# DASHBOARD (role-aware)
-# =============================================================
 @app.route("/dashboard")
 @login_required()
 def dashboard():
     u = current_user()
     if u["role"] == "admin": return redirect("/admin")
-    if u["role"] == "transport": return redirect("/transport/my")
-    active = "/dashboard"
-    if u["role"] in ("landlord","agent","lodge"):
-        return redirect("/dashboard/listings")
-    return redirect("/")
-
-
-@app.route("/dashboard/listings")
-@login_required()
-def dashboard_listings():
-    u = current_user()
-    if u["role"] not in ("landlord","agent","lodge"): abort(403)
     listings = q("SELECT * FROM listings WHERE user_id=? ORDER BY id DESC", (u["id"],))
-    return render_page(tab_bar(u["role"], "/dashboard/listings") + """
+    sub = active_subscription(u["id"])
+    return render_page("""
     <div class="card">
-      <h1>My listings ({{ listings|length }})</h1>
-      <p class="muted">Verification: <b>{{ u.verification_status }}</b></p>
-      {% if u.verification_status != 'verified' %}<p><a class="btn" href="/verify">Complete verification</a></p>{% endif %}
-      <p><a class="btn" href="/listing/new">+ New listing</a></p>
+      <h1>Dashboard — {{ u.full_name }}</h1>
+      <p class="muted">Role: {{ u.role|capitalize }} · Verification:
+        {% if u.verification_status=='verified' %}<span class="badge">✅ Verified</span>{% elif u.verification_status=='pending' %}<span class="badge pending">Pending</span>{% else %}<span class="badge rej">Unverified</span>{% endif %}
+        {% if sub %} · Subscription until {{ sub.ends_at }}{% endif %}</p>
+      {% if u.verification_status!='verified' %}<p><a class="btn" href="/verify">Complete verification</a></p>{% endif %}
+      <p><a class="btn" href="/listing/new">+ New listing</a><a class="btn sec" href="/subscription">Buy subscription</a><a class="btn sec" href="/dashboard/messages">Messages{% if unread_count %} ({{ unread_count }} new){% endif %}</a></p>
     </div>
     <div class="card">
-      <table>
-        <tr><th>Title</th><th>Category</th><th>Price</th><th>Status</th><th>Views/Clicks</th><th>Expires</th><th></th></tr>
-        {% for l in listings %}
-        <tr>
-          <td>{{ l.title }}</td>
-          <td>{{ l.category|replace('_',' ')|title }}</td>
-          <td>{{ price_label(l) }}</td>
-          <td>{{ l.status }}</td>
-          <td>{{ l.views }} / {{ l.clicks }}</td>
-          <td>{{ l.expires_at or '-' }}</td>
-          <td>
-            <a class="btn sm sec" href="/listing/{{ l.id }}/edit">Edit</a>
-            <a class="btn sm sec" href="/listing/{{ l.id }}/delete" onclick="return confirm('Delete?')">Delete</a>
-          </td>
-        </tr>
-        {% else %}<tr><td colspan="7" class="muted">No listings yet.</td></tr>{% endfor %}
+      <h2>My listings ({{ listings|length }})</h2>
+      <p class="muted">Total views: <b>{{ listings|sum(attribute='views') }}</b> · Contact clicks (WhatsApp/Call): <b>{{ listings|sum(attribute='clicks') }}</b></p>
+      <table><tr><th>Title</th><th>Type</th><th>Price</th><th>Status</th><th>Views/Clicks</th><th>Expires</th><th></th></tr>
+     {% for l in listings %}<tr><td>{{ l.title }}</td><td>{{ l.type }}</td><td>{{ l.currency }} {{ "%.2f"|format(l.price) }}</td><td>{{ l.status }}</td><td>{{ l.views or 0 }} / {{ l.clicks or 0 }}</td><td>{{ l.expires_at or '-' }}</td><td style="white-space:nowrap"><a class="btn sm sec" href="/listing/{{ l.id }}/edit">Edit</a>
+        {% if l.status in ('active','taken') %}<form method="post" action="/listing/{{ l.id }}/toggle_taken" style="display:inline"><button class="btn sm sec">{{ 'Mark available' if l.status=='taken' else 'Mark taken' }}</button></form>{% endif %}
+        {% if l.status == 'active' %}<a class="btn sm" href="/listing/{{ l.id }}/boost">{{ '★ Boosted' if l.is_featured else '🚀 Boost' }}</a>{% endif %}
+        <form method="post" action="/listing/{{ l.id }}/delete" style="display:inline" onsubmit="return confirm('Delete this listing?')"><button class="btn sm danger">Delete</button></form></td></tr>{% endfor %}
       </table>
     </div>
-    """, u=u, listings=listings)
-
+    """, u=u, listings=listings, sub=sub)
 
 @app.route("/dashboard/messages")
 @login_required()
-def dashboard_messages():
+def agent_inbox():
     u = current_user()
     if u["role"] == "admin": return redirect("/admin")
-    convs = q("""SELECT c.*, l.title,
-      (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id AND sender='tenant' AND read_at IS NULL) unread,
-      (SELECT body FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) last_msg
-      FROM conversations c JOIN listings l ON l.id=c.listing_id
-      WHERE c.agent_id=? ORDER BY c.last_activity DESC""", (u["id"],))
-    return render_page(tab_bar(u["role"], "/dashboard/messages") + """
-    <div class="card"><h1>Messages</h1>
-      <table>
-        <tr><th>Listing</th><th>Tenant</th><th>Last message</th><th>Unread</th><th></th></tr>
-        {% for c in convs %}
-        <tr><td>{{ c.title }}</td><td>{{ c.tenant_name or 'Anonymous' }}</td>
-        <td class="muted">{{ c.last_msg or '' }}</td>
-        <td>{% if c.unread %}<span class="badge rej">{{ c.unread }}</span>{% endif %}</td>
-        <td><a href="/dashboard/messages/{{ c.id }}">Open</a></td></tr>
-        {% else %}<tr><td colspan="5" class="muted">No conversations yet.</td></tr>{% endfor %}
+    convs = q("SELECT c.*, l.title, (SELECT COUNT(*) FROM messages WHERE conversation_id=c.id AND sender='tenant' AND read_at IS NULL) unread, (SELECT body FROM messages WHERE conversation_id=c.id ORDER BY id DESC LIMIT 1) last_msg FROM conversations c JOIN listings l ON l.id=c.listing_id WHERE c.agent_id=? ORDER BY c.last_activity DESC", (u["id"],))
+    return render_page("""
+    <div class="card">
+      <h1>Messages</h1>
+      <table><tr><th>Listing</th><th>Tenant</th><th>Last message</th><th>Unread</th><th></th></tr>
+      {% for c in convs %}<tr><td>{{ c.title }}</td><td>{{ c.tenant_name or 'Anonymous' }}{% if c.tenant_phone %}<br><span class="muted">{{ c.tenant_phone }}</span>{% endif %}</td><td class="muted">{{ c.last_msg or '' }}</td><td>{% if c.unread %}<span class="badge rej">{{ c.unread }} new</span>{% endif %}</td><td><a href="/dashboard/messages/{{ c.id }}">Open</a></td></tr>
+      {% else %}<tr><td colspan="5" class="muted">No conversations yet.</td></tr>{% endfor %}
       </table>
     </div>
-    """, u=u, convs=convs)
+    """, convs=convs)
 
-
-@app.route("/dashboard/messages/<int:cid>", methods=["GET","POST"])
+@app.route("/dashboard/messages/<int:cid>", methods=["GET", "POST"])
 @login_required()
-def dashboard_thread(cid):
+def agent_thread(cid):
     u = current_user()
     c = q("SELECT * FROM conversations WHERE id=? AND agent_id=?", (cid, u["id"]), one=True)
     if not c: abort(404)
     l = q("SELECT * FROM listings WHERE id=?", (c["listing_id"],), one=True)
     if request.method == "POST":
-        body = sanitize_text(request.form.get("body",""), 2000)
-        if body:
-            ex("INSERT INTO messages(conversation_id,sender,body) VALUES(?,?,?)", (cid, "agent", body))
-            ex("UPDATE conversations SET last_activity=datetime('now') WHERE id=?", (cid,))
+        body = sanitize_text(request.form.get("body", ""), 2000)
+        if body: ex("INSERT INTO messages(conversation_id,sender,body) VALUES(?,?,?)", (cid, "agent", body)); ex("UPDATE conversations SET last_activity=datetime('now') WHERE id=?", (cid,))
         return redirect(f"/dashboard/messages/{cid}")
     msgs = q("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
     ex("UPDATE messages SET read_at=datetime('now') WHERE conversation_id=? AND sender='tenant' AND read_at IS NULL", (cid,))
-    return render_page(tab_bar(u["role"], "/dashboard/messages") + """
+    nudge = ""
+    if c["tenant_phone"]:
+        last_agent = next((m for m in reversed(msgs) if m["sender"] == "agent"), None)
+        if last_agent: nudge = f"https://wa.me/{wa_number(c['tenant_phone'])}?text=Reply%20from%20agent%20about%20'{l['title']}':%20{last_agent['body'][:200]}"
+    return render_page("""
     <div class="card">
       <h1>Conversation · {{ l.title }}</h1>
-      <div class="muted">Tenant: {{ c.tenant_name or 'Anonymous' }}{% if c.tenant_phone %} · {{ c.tenant_phone }}{% endif %}</div>
-      <div class="chat-box" style="margin-top:10px">
-        {% for m in msgs %}<div class="msg {{ m.sender }}">{{ m.body }}<span class="t">{{ m.sender|capitalize }} · {{ m.created_at }}</span></div>{% endfor %}
-      </div>
+      <div class="muted">Tenant: {{ c.tenant_name or 'Anonymous' }}{% if c.tenant_phone %} · {{ c.tenant_phone }}{% endif %}{% if c.tenant_email %} · {{ c.tenant_email }}{% endif %}</div>
+      <div class="chat-box" style="margin-top:10px">{% for m in msgs %}<div class="msg {{ m.sender }}">{{ m.body }}<span class="t">{{ m.sender|capitalize }} · {{ m.created_at }}</span></div>{% endfor %}</div>
       <form method="post" style="margin-top:10px">
         <textarea name="body" rows="3" required></textarea>
-        <div style="margin-top:8px">
-          <button class="btn">Send</button>
-          {% if c.tenant_phone %}<a class="btn wa" target="_blank" href="https://wa.me/{{ wa_number(c.tenant_phone) }}">💬 Notify on WhatsApp</a>{% endif %}
-        </div>
+        <div style="margin-top:8px"><button class="btn">Send</button>{% if nudge %}<a class="btn wa" href="{{ nudge }}" target="_blank">💬 Notify tenant on WhatsApp</a>{% endif %}{% if c.tenant_phone %}<a class="btn call" href="tel:{{ tel_number(c.tenant_phone) }}">📞 Call tenant</a>{% endif %}</div>
       </form>
+      <p class="muted">🔗 Guest link: <code>{{ request.url_root }}chat/{{ c.token }}</code></p>
     </div>
-    """, c=c, l=l, msgs=msgs, u=u)
+    """, c=c, l=l, msgs=msgs, nudge=nudge)
 
-
-# =============================================================
-# LISTING CREATE (category-aware)
-# =============================================================
-@app.route("/listing/new", methods=["GET","POST"])
+@app.route("/listing/new", methods=["GET", "POST"])
 @login_required()
 def listing_new():
     u = current_user()
     if u["role"] == "admin": abort(403)
-    if u["verification_status"] != "verified":
-        flash("Verify your account before listing.", "error"); return redirect("/verify")
-    allowed_cats = {
-        "landlord": ["house_rent","house_sale","shop_rent","shop_sale","stand_sale"],
-        "agent": ["house_rent","house_sale","shop_rent","shop_sale","stand_sale"],
-        "lodge": ["lodge"],
-        "transport": [],
-    }.get(u["role"], [])
-    if not allowed_cats:
-        flash("Your role cannot create listings.", "error"); return redirect("/dashboard")
-    durations = q("SELECT * FROM listing_durations WHERE active=1 ORDER BY days")
+    if u["verification_status"] != "verified": flash("Verify before listing.", "error"); return redirect("/verify")
     if request.method == "POST":
-        f = request.form
-        cat = f.get("category")
-        if cat not in allowed_cats: flash("Invalid category.", "error"); return redirect("/listing/new")
-        duration_id = f.get("duration_id", type=int)
-        d = q("SELECT * FROM listing_durations WHERE id=? AND active=1", (duration_id,), one=True)
-        if not d: flash("Choose a duration.", "error"); return redirect("/listing/new")
-        if not f.get("title") or not f.get("price") or not f.get("city"):
-            flash("Title, price and city are required.", "error"); return redirect("/listing/new")
-        fields = {
-            "user_id": u["id"], "category": cat,
-            "title": f["title"], "description": f.get("description",""),
-            "price": float(f["price"]), "currency": f.get("currency","USD"),
-            "rooms": int(f["rooms"]) if f.get("rooms") else None,
-            "amenities": f.get("amenities",""),
-            "city": f["city"], "suburb": f.get("suburb",""),
-            "lat": float(f["lat"]) if f.get("lat") else None,
-            "lng": float(f["lng"]) if f.get("lng") else None,
-            "contact_name": f.get("contact_name", u["full_name"]),
-            "contact_phone": f.get("contact_phone", u["phone"]),
-            "status": "pending_payment",
-        }
-        if cat == "lodge":
-            fields.update({
-                "lodging_kind": f.get("lodging_kind",""),
-                "star_rating": int(f["star_rating"]) if f.get("star_rating") else None,
-                "checkin_time": f.get("checkin_time",""), "checkout_time": f.get("checkout_time",""),
-                "rate_per_night": float(f["rate_per_night"]) if f.get("rate_per_night") else None,
-                "rate_per_week": float(f["rate_per_week"]) if f.get("rate_per_week") else None,
-                "rate_per_month": float(f["rate_per_month"]) if f.get("rate_per_month") else None,
-                "max_guests": int(f["max_guests"]) if f.get("max_guests") else None,
-                "bedrooms": int(f["bedrooms"]) if f.get("bedrooms") else None,
-                "bathrooms": int(f["bathrooms"]) if f.get("bathrooms") else None,
-                "beds": int(f["beds"]) if f.get("beds") else None,
-                "has_wifi": 1 if f.get("has_wifi") else 0,
-                "has_pool": 1 if f.get("has_pool") else 0,
-                "has_restaurant": 1 if f.get("has_restaurant") else 0,
-                "has_parking": 1 if f.get("has_parking") else 0,
-                "has_ac": 1 if f.get("has_ac") else 0,
-                "has_dstv": 1 if f.get("has_dstv") else 0,
-                "has_breakfast": 1 if f.get("has_breakfast") else 0,
-                "has_gym": 1 if f.get("has_gym") else 0,
-                "has_laundry": 1 if f.get("has_laundry") else 0,
-                "policies": f.get("policies",""),
-                "nearby_attractions": f.get("nearby_attractions",""),
-            })
-        if cat == "stand_sale":
-            fields.update({
-                "area_sqm": float(f["area_sqm"]) if f.get("area_sqm") else None,
-                "title_deed_status": f.get("title_deed_status",""),
-                "zoning": f.get("zoning",""),
-                "road_access": f.get("road_access",""),
-                "services_available": f.get("services_available",""),
-                "price_per_sqm": (float(f["price"])/float(f["area_sqm"])) if f.get("area_sqm") and float(f["area_sqm"])>0 else None,
-            })
-        cols = ",".join(fields.keys())
-        placeholders = ",".join(["?"]*len(fields))
-        lid = ex(f"INSERT INTO listings({cols}) VALUES({placeholders})", tuple(fields.values()))
-        for i, fph in enumerate(request.files.getlist("photos")):
-            name = save_upload(fph, f"l{lid}_{i}")
-            if name: ex("INSERT INTO listing_photos(listing_id,url,watermarked,sort_order) VALUES(?,?,?,?)",
-                        (lid, name, 1, i))
-        # create the payment for chosen duration
+        data = request.form
+        for k in ("title", "price", "city", "type"):
+            if not data.get(k): flash(f"Missing {k}.", "error"); return redirect("/listing/new")
+        lid = ex("INSERT INTO listings(user_id,type,title,description,price,currency,rooms,amenities,city,suburb,lat,lng,contact_name,contact_phone,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending_payment')", (u["id"], data["type"], data["title"], data.get("description", ""), float(data["price"]), data.get("currency", "USD"), int(data["rooms"]) if data.get("rooms") else None, data.get("amenities", ""), data["city"], data.get("suburb", ""), float(data["lat"]) if data.get("lat") else None, float(data["lng"]) if data.get("lng") else None, data.get("contact_name", u["full_name"]), data.get("contact_phone", u["phone"])))
+        for i, f in enumerate(request.files.getlist("photos")):
+            name = save_upload(f, f"l{lid}_{i}")
+            if name: ex("INSERT INTO listing_photos(listing_id,url,watermarked,sort_order) VALUES(?,?,?,?)", (lid, name, 1, i))
+        if active_subscription(u["id"]): ex("UPDATE listings SET status='pending_review' WHERE id=?", (lid,)); flash("Submitted for review."); return redirect("/dashboard")
+        tier = q("SELECT * FROM pricing_tiers WHERE type='per_listing' AND active=1 ORDER BY price_usd ASC LIMIT 1", one=True)
+        if not tier: flash("No per-listing tier configured.", "error"); return redirect("/dashboard")
         ref = gen_ref()
-        pid = ex("""INSERT INTO payments(user_id, listing_id, duration_id, type, amount, currency, ref_code, status)
-                    VALUES(?,?,?,'listing_fee',?,?,?,'awaiting_verification')""",
-                 (u["id"], lid, d["id"], d["price_usd"], "USD", ref))
+        pid = ex("INSERT INTO payments(user_id,listing_id,tier_id,type,amount,currency,ref_code,status) VALUES(?,?,?,'per_listing',?,?,?,'awaiting_verification')", (u["id"], lid, tier["id"], tier["price_usd"], "USD", ref))
         return redirect(f"/checkout/{pid}")
-    return render_page(tab_bar(u["role"], "/listing/new") + """
+    return render_page("""
     <div class="card">
       <h1>New listing</h1>
-      <form method="post" enctype="multipart/form-data" id="nlForm">
-        <label>Category</label>
-        <select name="category" required onchange="toggleCat(this.value)">
-          {% for c in allowed_cats %}<option value="{{ c }}">{{ c|replace('_',' ')|title }}</option>{% endfor %}
-        </select>
-        <div class="row">
-          <div><label>Title</label><input name="title" required></div>
-          <div><label>Price ({{ get_setting('default_currency','USD') }})</label><input name="price" type="number" step="0.01" required></div>
-        </div>
-        <div class="row">
-          <div><label>Currency</label><select name="currency"><option>USD</option><option>ZWG</option></select></div>
-          <div><label>Rooms</label><input name="rooms" type="number"></div>
-        </div>
-        <div class="row">
-          <div><label>City</label><input name="city" required></div>
-          <div><label>Suburb</label><input name="suburb"></div>
-        </div>
-        <div class="row">
-          <div><label>Latitude</label><input name="lat" step="0.000001"></div>
-          <div><label>Longitude</label><input name="lng" step="0.000001"></div>
-        </div>
-
-        <div id="lodgeFields" style="display:none;border-top:1px dashed var(--line);margin-top:10px;padding-top:10px">
-          <h3>Lodge details</h3>
-          <div class="row">
-            <div><label>Lodging kind</label>
-              <select name="lodging_kind">
-                <option value="hotel">Hotel</option><option value="lodge">Lodge</option>
-                <option value="guesthouse">Guesthouse</option><option value="bnb">B&B</option>
-                <option value="backpackers">Backpackers</option><option value="self_catering">Self-catering</option>
-                <option value="safari_camp">Safari camp</option><option value="cottage">Cottage</option>
-              </select>
-            </div>
-            <div><label>Star rating</label><input name="star_rating" type="number" min="1" max="5"></div>
-          </div>
-          <div class="row">
-            <div><label>Check-in</label><input name="checkin_time" placeholder="14:00"></div>
-            <div><label>Check-out</label><input name="checkout_time" placeholder="10:00"></div>
-          </div>
-          <div class="row">
-            <div><label>Rate/night</label><input name="rate_per_night" type="number" step="0.01"></div>
-            <div><label>Rate/week</label><input name="rate_per_week" type="number" step="0.01"></div>
-            <div><label>Rate/month</label><input name="rate_per_month" type="number" step="0.01"></div>
-          </div>
-          <div class="row">
-            <div><label>Max guests</label><input name="max_guests" type="number"></div>
-            <div><label>Bedrooms</label><input name="bedrooms" type="number"></div>
-            <div><label>Bathrooms</label><input name="bathrooms" type="number"></div>
-            <div><label>Beds</label><input name="beds" type="number"></div>
-          </div>
-          <div class="row">
-            <label><input type="checkbox" name="has_wifi"> WiFi</label>
-            <label><input type="checkbox" name="has_pool"> Pool</label>
-            <label><input type="checkbox" name="has_restaurant"> Restaurant</label>
-            <label><input type="checkbox" name="has_parking"> Parking</label>
-            <label><input type="checkbox" name="has_ac"> A/C</label>
-            <label><input type="checkbox" name="has_dstv"> DSTV</label>
-            <label><input type="checkbox" name="has_breakfast"> Breakfast</label>
-            <label><input type="checkbox" name="has_gym"> Gym</label>
-            <label><input type="checkbox" name="has_laundry"> Laundry</label>
-          </div>
-          <label>Policies</label><textarea name="policies" rows="2"></textarea>
-          <label>Nearby attractions</label><textarea name="nearby_attractions" rows="2"></textarea>
-        </div>
-
-        <div id="standFields" style="display:none;border-top:1px dashed var(--line);margin-top:10px;padding-top:10px">
-          <h3>Stand details</h3>
-          <div class="row">
-            <div><label>Area (m²)</label><input name="area_sqm" type="number" step="0.01"></div>
-            <div><label>Title deed status</label>
-              <select name="title_deed_status">
-                <option value="titled">Titled</option>
-                <option value="offer_letter">Offer letter</option>
-                <option value="gazetted">Gazetted</option>
-                <option value="not_gazetted">Not gazetted</option>
-              </select>
-            </div>
-          </div>
-          <div class="row">
-            <div><label>Zoning</label>
-              <select name="zoning">
-                <option value="residential">Residential</option>
-                <option value="commercial">Commercial</option>
-                <option value="industrial">Industrial</option>
-                <option value="agricultural">Agricultural</option>
-              </select>
-            </div>
-            <div><label>Road access</label>
-              <select name="road_access">
-                <option value="tarred">Tarred</option>
-                <option value="gravel">Gravel</option>
-                <option value="earth">Earth</option>
-                <option value="none">None</option>
-              </select>
-            </div>
-          </div>
-          <label>Services available (water, electricity, sewer…)</label>
-          <input name="services_available">
-        </div>
-
-        <label>Amenities (comma-separated)</label><input name="amenities">
-        <label>Description</label><textarea name="description" rows="4"></textarea>
-        <label>Contact name</label><input name="contact_name" value="{{ u.full_name }}">
-        <label>Contact phone (WhatsApp)</label><input name="contact_phone" value="{{ u.phone }}">
+      <form method="post" enctype="multipart/form-data">
+        <div class="row"><div><label>Title</label><input name="title" required></div><div><label>Type</label><select name="type"><option value="rent">For rent</option><option value="sale">For sale</option><option value="shop">Shop</option></select></div></div>
+        <div class="row"><div><label>Price</label><input name="price" type="number" step="0.01" required></div><div><label>Currency</label><select name="currency"><option>USD</option><option>ZWG</option></select></div><div><label>Rooms</label><input name="rooms" type="number"></div></div>
+        <div class="row"><div><label>City</label><input name="city" required></div><div><label>Suburb</label><input name="suburb"></div></div>
+        <div class="row"><div><label>Latitude</label><input name="lat" step="0.000001"></div><div><label>Longitude</label><input name="lng" step="0.000001"></div></div>
+        <label>Amenities (comma-separated)</label><input name="amenities"><label>Description</label><textarea name="description" rows="4"></textarea>
+        <label>Contact name</label><input name="contact_name" value="{{ u.full_name }}"><label>Contact phone (WhatsApp)</label><input name="contact_phone" value="{{ u.phone }}">
         <label>Photos</label><input type="file" name="photos" multiple accept="image/*">
-        <label>Listing duration (price)</label>
-        <select name="duration_id" required>
-          {% for d in durations %}
-            <option value="{{ d.id }}">{{ d.label }} — USD {{ '%.2f'|format(d.price_usd) }}</option>
-          {% endfor %}
-        </select>
-        <div style="margin-top:14px"><button class="btn">Submit & continue to payment</button></div>
+        <div style="margin-top:14px"><button class="btn">Submit & continue</button></div>
       </form>
     </div>
-    <script>
-      function toggleCat(c){
-        document.getElementById('lodgeFields').style.display = (c==='lodge')?'block':'none';
-        document.getElementById('standFields').style.display = (c==='stand_sale')?'block':'none';
-      }
-      toggleCat(document.querySelector('[name=category]').value);
-    </script>
-    """, u=u, allowed_cats=allowed_cats, durations=durations)
+    """, u=u)
 
-
-@app.route("/listing/<int:lid>/edit", methods=["GET","POST"])
-@login_required()
-def listing_edit(lid):
-    u = current_user()
-    l = q("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, u["id"]), one=True)
-    if not l: abort(404)
-    if request.method == "POST":
-        ex("""UPDATE listings SET title=?, description=?, price=?, currency=?, rooms=?, amenities=?,
-              city=?, suburb=?, contact_name=?, contact_phone=? WHERE id=?""",
-           (request.form["title"], request.form.get("description",""),
-            float(request.form["price"]), request.form.get("currency","USD"),
-            int(request.form["rooms"]) if request.form.get("rooms") else None,
-            request.form.get("amenities",""), request.form["city"],
-            request.form.get("suburb",""), request.form.get("contact_name",""),
-            request.form.get("contact_phone",""), lid))
-        flash("Updated."); return redirect("/dashboard/listings")
-    return render_page(tab_bar(u["role"], "/dashboard/listings") + """
-    <div class="card">
-      <h1>Edit listing</h1>
-      <form method="post">
-        <label>Title</label><input name="title" value="{{ l.title }}" required>
-        <label>Price</label><input name="price" type="number" step="0.01" value="{{ l.price }}" required>
-        <div class="row"><div><label>Currency</label><input name="currency" value="{{ l.currency }}"></div>
-        <div><label>Rooms</label><input name="rooms" type="number" value="{{ l.rooms or '' }}"></div></div>
-        <div class="row"><div><label>City</label><input name="city" value="{{ l.city }}" required></div>
-        <div><label>Suburb</label><input name="suburb" value="{{ l.suburb or '' }}"></div></div>
-        <label>Amenities</label><input name="amenities" value="{{ l.amenities or '' }}">
-        <label>Description</label><textarea name="description" rows="4">{{ l.description or '' }}</textarea>
-        <label>Contact name</label><input name="contact_name" value="{{ l.contact_name or '' }}">
-        <label>Contact phone</label><input name="contact_phone" value="{{ l.contact_phone or '' }}">
-        <div style="margin-top:12px"><button class="btn">Save</button></div>
-      </form>
-    </div>
-    """, l=l, u=u)
-
-
-@app.route("/listing/<int:lid>/delete")
-@login_required()
-def listing_delete_own(lid):
-    u = current_user()
-    l = q("SELECT * FROM listings WHERE id=? AND user_id=?", (lid, u["id"]), one=True)
-    if not l: abort(404)
-    ex("DELETE FROM listings WHERE id=?", (lid,))
-    flash("Listing deleted."); return redirect("/dashboard/listings")
-
-
-# =============================================================
-# CHECKOUT
-# =============================================================
-@app.route("/checkout/<int:pid>", methods=["GET","POST"])
+@app.route("/checkout/<int:pid>", methods=["GET", "POST"])
 @login_required()
 def checkout(pid):
     u = current_user()
     p = q("SELECT * FROM payments WHERE id=? AND user_id=?", (pid, u["id"]), one=True)
     if not p: abort(404)
     if request.method == "POST":
-        proof = save_upload(request.files.get("proof"), f"pay{pid}")
-        txn = request.form.get("txn_id","").strip()
-        if not proof or not txn:
-            flash("Proof and Txn ID required.", "error"); return redirect(f"/checkout/{pid}")
-        ex("UPDATE payments SET proof_url=?, txn_id=?, status='awaiting_verification' WHERE id=?",
-           (proof, txn, pid))
+        proof, txn = save_upload(request.files.get("proof"), f"pay{pid}"), request.form.get("txn_id", "").strip()
+        if not proof or not txn: flash("Proof and Txn ID required.", "error"); return redirect(f"/checkout/{pid}")
+        ex("UPDATE payments SET proof_url=?, txn_id=?, status='awaiting_verification' WHERE id=?", (proof, txn, pid))
         flash("Submitted for verification."); return redirect("/dashboard")
     return render_page("""
     <div class="card" style="max-width:600px;margin:0 auto">
-      <h1>Complete EcoCash payment</h1>
-      <p>Amount: <b>{{ p.currency }} {{ '%.2f'|format(p.amount) }}</b></p>
-      <p>Send to EcoCash:<br><b>{{ get_setting('ecocash_number') }}</b><br>
-         Name: <b>{{ get_setting('ecocash_receiver_name') }}</b><br>
-         Reference: <b>{{ p.ref_code }}</b></p>
+      <h1>Complete EcoCash payment</h1><p>Amount: <b>{{ p.currency }} {{ '%.2f'|format(p.amount) }}</b></p>
+      <p>Send to EcoCash:<br><b>{{ get_setting('ecocash_number') }}</b><br>Name: <b>{{ get_setting('ecocash_receiver_name') }}</b><br>Reference: <b>{{ p.ref_code }}</b></p>
       <hr>
-      <form method="post" enctype="multipart/form-data">
-        <label>Proof screenshot</label><input type="file" name="proof" accept="image/*" required>
-        <label>EcoCash transaction ID</label><input name="txn_id" required>
-        <div style="margin-top:12px"><button class="btn">I have paid</button></div>
-      </form>
+      <form method="post" enctype="multipart/form-data"><label>Proof screenshot</label><input type="file" name="proof" accept="image/*" required><label>EcoCash transaction ID</label><input name="txn_id" required><div style="margin-top:12px"><button class="btn">I have paid</button></div></form>
     </div>
     """, p=p)
-
 
 @app.route("/subscription")
 @login_required()
 def subscription():
     tiers = q("SELECT * FROM pricing_tiers WHERE type='subscription' AND active=1")
-    return render_page(tab_bar(current_user()["role"], "/subscription") + """
-    <div class="card"><h1>Buy subscription</h1>
-      <form method="post" action="/subscription/buy">
-        <select name="tier_id">
-          {% for t in tiers %}<option value="{{ t.id }}">{{ t.name }} — {{ t.duration_days }} days — ${{ '%.2f'|format(t.price_usd) }}</option>{% endfor %}
-        </select>
-        <div style="margin-top:12px"><button class="btn">Continue</button></div>
-      </form>
-    </div>
+    return render_page("""
+    <div class="card"><h1>Buy subscription</h1><form method="post" action="/subscription/buy"><select name="tier_id">{% for t in tiers %}<option value="{{ t.id }}">{{ t.name }} — {{ t.duration_days }} days — ${{ '%.2f'|format(t.price_usd) }}</option>{% endfor %}</select><div style="margin-top:12px"><button class="btn">Continue</button></div></form></div>
     """, tiers=tiers)
-
 
 @app.route("/subscription/buy", methods=["POST"])
 @login_required()
@@ -1447,607 +827,126 @@ def subscription_buy():
     t = q("SELECT * FROM pricing_tiers WHERE id=? AND type='subscription'", (request.form["tier_id"],), one=True)
     if not t: abort(404)
     ref = gen_ref()
-    pid = ex("INSERT INTO payments(user_id,tier_id,type,amount,currency,ref_code,status) VALUES(?,?,'subscription',?,'USD',?,'awaiting_verification')",
-             (u["id"], t["id"], t["price_usd"], ref))
+    pid = ex("INSERT INTO payments(user_id,tier_id,type,amount,currency,ref_code,status) VALUES(?,?,'subscription',?,'USD',?,'awaiting_verification')", (u["id"], t["id"], t["price_usd"], ref))
     return redirect(f"/checkout/{pid}")
+  # ===== BOOST PRICES =====
+def get_boost_prices():
+    try:
+        ex("CREATE TABLE IF NOT EXISTS boost_prices (id INTEGER PRIMARY KEY, label TEXT, days INTEGER, price REAL)")
+    except: pass
+    prices = q("SELECT * FROM boost_prices ORDER BY days")
+    if not prices:
+        defaults = [("3 Days", 3, 2), ("1 Week", 7, 5), ("2 Weeks", 14, 8), ("3 Weeks", 21, 10), ("Monthly", 30, 15), ("Unlimited", 9999, 30)]
+        for label, days, price in defaults:
+            ex("INSERT INTO boost_prices (label, days, price) VALUES (?,?,?)", (label, days, price))
+        prices = q("SELECT * FROM boost_prices ORDER BY days")
+    return prices
 
+@app.route("/admin/boost-prices", methods=["POST"])
+@admin_required
+def admin_boost_prices():
+    for key in request.form:
+        if key.startswith("price_"):
+            pid = key.replace("price_", "")
+            try:
+                ex("UPDATE boost_prices SET price=? WHERE id=?", (float(request.form[key]), pid))
+            except: pass
+    return redirect("/admin")
 
-# =============================================================
-# TRANSPORT
-# =============================================================
-@app.route("/transport")
-def transport_home():
-    city = request.args.get("city","").strip()
-    ptype = request.args.get("type","").strip()
-    sql = "SELECT * FROM transport_providers WHERE blacklisted=0"
-    args = []
-    if city: sql += " AND lower(city)=?"; args.append(city.lower())
-    if ptype: sql += " AND provider_type=?"; args.append(ptype)
-    sql += " ORDER BY verified DESC, id DESC"
-    providers = q(sql, args)
-    open_requests = q("SELECT * FROM transport_requests WHERE status='open' ORDER BY id DESC LIMIT 20")
-    return render_page("""
-    <h1>🚚 Transport</h1>
-    <div class="card">
-      <h2>Find a provider</h2>
-      <form method="get" class="row">
-        <div><label>City</label><input name="city" value="{{ request.args.city or '' }}"></div>
-        <div><label>Type</label>
-          <select name="type">
-            <option value="">Any</option>
-            <option value="taxi">Taxi</option><option value="shuttle">Shuttle</option>
-            <option value="truck">Truck</option><option value="mover">Mover</option>
-            <option value="bus">Bus</option><option value="mixed">Mixed</option>
-          </select>
-        </div>
-        <div style="align-self:flex-end"><button class="btn">Search</button></div>
-      </form>
-    </div>
-    <div class="grid">
-      {% for t in providers %}
-      <div class="card">
-        <b>{{ t.business_name }}</b> <span class="muted">· {{ t.provider_type }}</span>
-        {% if t.verified %}<span class="badge ok">✅ Verified</span>{% endif %}
-        <div class="muted">📍 {{ t.city }}</div>
-        {% if t.vehicle_summary %}<div class="muted">{{ t.vehicle_summary }}</div>{% endif %}
-        {% if t.description %}<p class="muted">{{ t.description }}</p>{% endif %}
-        <a class="btn wa sm" target="_blank" href="https://wa.me/{{ wa_number(t.whatsapp or t.phone) }}">💬 WhatsApp</a>
-        <a class="btn call sm" href="tel:{{ tel_number(t.phone) }}">📞 Call</a>
-      </div>
-      {% else %}<p class="muted">No providers.</p>{% endfor %}
-    </div>
-    <h2>Open requests</h2>
-    <div class="card">
-      <table>
-        <tr><th>Type</th><th>From</th><th>To</th><th>When</th><th>City</th></tr>
-        {% for r in open_requests %}
-        <tr><td>{{ r.request_type }}</td><td>{{ r.from_location }}</td><td>{{ r.to_location }}</td>
-        <td>{{ r.when_date or '' }} {{ r.when_time or '' }}</td><td>{{ r.city or '' }}</td></tr>
-        {% else %}<tr><td colspan="5" class="muted">No open requests.</td></tr>{% endfor %}
-      </table>
-      <p><a class="btn" href="/transport/request">+ Post a transport request</a></p>
-    </div>
-    """)
-
-
-@app.route("/transport/request", methods=["GET","POST"])
-def transport_request():
-    u = current_user()
-    if request.method == "POST":
-        f = request.form
-        if not f.get("request_type"):
-            flash("Request type required.", "error"); return redirect("/transport/request")
-        rid = ex("""INSERT INTO transport_requests(
-            requester_user_id, requester_name, requester_phone,
-            request_type, from_location, to_location, when_date, when_time,
-            description, budget, city, linked_listing_id)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-          (u["id"] if u else None, f.get("requester_name",""), f.get("requester_phone",""),
-           f["request_type"], f.get("from_location",""), f.get("to_location",""),
-           f.get("when_date",""), f.get("when_time",""),
-           f.get("description",""), f.get("budget",""), f.get("city",""),
-           int(f["linked"]) if f.get("linked") else None))
-        flash("Request posted! Providers will contact you.")
-        return redirect("/transport")
-    return render_page("""
-    <div class="card" style="max-width:600px;margin:0 auto">
-      <h1>Post a transport request</h1>
-      <form method="post">
-        <label>Request type</label>
-        <select name="request_type" required>
-          <option value="moving">Moving house</option>
-          <option value="taxi">Taxi</option>
-          <option value="shuttle">Shuttle</option>
-          <option value="truck">Truck</option>
-          <option value="bus">Bus</option>
-          <option value="other">Other</option>
-        </select>
-        {% if not current_user %}
-          <label>Your name</label><input name="requester_name">
-          <label>Your phone (WhatsApp)</label><input name="requester_phone">
-        {% endif %}
-        <div class="row">
-          <div><label>From</label><input name="from_location"></div>
-          <div><label>To</label><input name="to_location"></div>
-        </div>
-        <div class="row">
-          <div><label>Date</label><input type="date" name="when_date"></div>
-          <div><label>Time</label><input type="time" name="when_time"></div>
-        </div>
-        <label>City</label><input name="city" value="{{ request.args.city or '' }}">
-        <label>Description</label><textarea name="description" rows="3"></textarea>
-        <label>Budget (optional)</label><input name="budget">
-        <input type="hidden" name="linked" value="{{ request.args.linked or '' }}">
-        <div style="margin-top:12px"><button class="btn">Post request</button></div>
-      </form>
-    </div>
-    """)
-
-
-@app.route("/transport/my")
-@login_required()
-def transport_my():
-    u = current_user()
-    if u["role"] != "transport": return redirect("/dashboard")
-    p = q("SELECT * FROM transport_providers WHERE user_id=?", (u["id"],), one=True)
-    return render_page(tab_bar("transport", "/transport/my") + """
-    <div class="card">
-      <h1>My transport profile</h1>
-      {% if p %}
-        <b>{{ p.business_name }}</b> · {{ p.provider_type }} · {{ p.city }}
-        {% if p.verified %}<span class="badge ok">✅ Verified</span>{% endif %}
-        <p class="muted">{{ p.vehicle_summary or '' }}</p>
-        <p class="muted">WhatsApp: {{ p.whatsapp or p.phone }}</p>
-        <a class="btn" href="/transport/my/edit">Edit</a>
-      {% else %}
-        <p>You haven't created your provider profile yet.</p>
-        <a class="btn" href="/transport/my/edit">Create profile</a>
-      {% endif %}
-    </div>
-    """, u=u, p=p)
-
-
-@app.route("/transport/my/edit", methods=["GET","POST"])
-@login_required()
-def transport_my_edit():
-    u = current_user()
-    if u["role"] != "transport": abort(403)
-    p = q("SELECT * FROM transport_providers WHERE user_id=?", (u["id"],), one=True)
-    if request.method == "POST":
-        f = request.form
-        if p:
-            ex("""UPDATE transport_providers SET business_name=?, provider_type=?, city=?,
-                  service_areas=?, description=?, phone=?, whatsapp=?, email=?, vehicle_summary=?
-                  WHERE id=?""",
-               (f["business_name"], f["provider_type"], f["city"],
-                f.get("service_areas",""), f.get("description",""),
-                f.get("phone",""), f.get("whatsapp",""), f.get("email",""),
-                f.get("vehicle_summary",""), p["id"]))
-        else:
-            ex("""INSERT INTO transport_providers(user_id,business_name,provider_type,city,
-                  service_areas,description,phone,whatsapp,email,vehicle_summary)
-                  VALUES(?,?,?,?,?,?,?,?,?,?)""",
-               (u["id"], f["business_name"], f["provider_type"], f["city"],
-                f.get("service_areas",""), f.get("description",""),
-                f.get("phone", u["phone"]), f.get("whatsapp", u["phone"]),
-                f.get("email", u["email"]), f.get("vehicle_summary","")))
-        flash("Saved."); return redirect("/transport/my")
-    return render_page(tab_bar("transport", "/transport/my") + """
-    <div class="card">
-      <h1>Transport profile</h1>
-      <form method="post">
-        <label>Business name</label><input name="business_name" value="{{ p.business_name if p else '' }}" required>
-        <label>Provider type</label>
-        <select name="provider_type">
-          {% for t in ['taxi','shuttle','truck','mover','bus','mixed'] %}
-          <option value="{{ t }}" {{ 'selected' if p and p.provider_type==t }}>{{ t }}</option>
-          {% endfor %}
-        </select>
-        <label>City</label><input name="city" value="{{ p.city if p else '' }}" required>
-        <label>Service areas</label><input name="service_areas" value="{{ p.service_areas if p else '' }}">
-        <label>Description</label><textarea name="description" rows="3">{{ p.description if p else '' }}</textarea>
-        <div class="row">
-          <div><label>Phone</label><input name="phone" value="{{ p.phone if p else '' }}"></div>
-          <div><label>WhatsApp</label><input name="whatsapp" value="{{ p.whatsapp if p else '' }}"></div>
-        </div>
-        <label>Email</label><input name="email" value="{{ p.email if p else '' }}">
-        <label>Vehicle summary</label><input name="vehicle_summary" value="{{ p.vehicle_summary if p else '' }}" placeholder="e.g. Toyota Hiace (14 seats), 1.5t truck">
-        <div style="margin-top:12px"><button class="btn">Save</button></div>
-      </form>
-    </div>
-    """, p=p, u=u)
-
-
-@app.route("/transport/requests")
-@login_required()
-def transport_requests_list():
-    u = current_user()
-    if u["role"] != "transport": abort(403)
-    p = q("SELECT * FROM transport_providers WHERE user_id=?", (u["id"],), one=True)
-    reqs = q("SELECT * FROM transport_requests WHERE status='open' ORDER BY id DESC")
-    quotes = {}
-    if p:
-        for r in q("SELECT * FROM transport_quotes WHERE provider_id=?", (p["id"],)):
-            quotes[r["request_id"]] = r
-    return render_page(tab_bar("transport", "/transport/requests") + """
-    <h1>Open requests</h1>
-    <div class="card">
-      <table>
-        <tr><th>Type</th><th>From → To</th><th>When</th><th>City</th><th>Budget</th><th>Action</th></tr>
-        {% for r in reqs %}
-        <tr>
-          <td>{{ r.request_type }}</td>
-          <td>{{ r.from_location }} → {{ r.to_location }}</td>
-          <td>{{ r.when_date or '' }} {{ r.when_time or '' }}</td>
-          <td>{{ r.city or '' }}</td>
-          <td>{{ r.budget or '—' }}</td>
-          <td>
-            {% if r.id in quotes %}
-              Quoted: ${{ quotes[r.id].price }}
-            {% else %}
-              <form method="post" action="/transport/quote/{{ r.id }}">
-                <input name="price" type="number" step="0.01" placeholder="Price" style="width:90px;display:inline">
-                <input name="message" placeholder="Message" style="width:140px;display:inline">
-                <button class="btn sm">Send quote</button>
-              </form>
-            {% endif %}
-          </td>
-        </tr>
-        {% else %}<tr><td colspan="6" class="muted">No open requests.</td></tr>{% endfor %}
-      </table>
-    </div>
-    """, u=u, reqs=reqs, quotes=quotes)
-
-
-@app.route("/transport/quote/<int:rid>", methods=["POST"])
-@login_required()
-def transport_quote(rid):
-    u = current_user()
-    if u["role"] != "transport": abort(403)
-    p = q("SELECT * FROM transport_providers WHERE user_id=?", (u["id"],), one=True)
-    if not p: abort(403)
-    ex("INSERT INTO transport_quotes(request_id,provider_id,price,message) VALUES(?,?,?,?)",
-       (rid, p["id"], float(request.form.get("price",0)), request.form.get("message","")))
-    flash("Quote sent."); return redirect("/transport/requests")
-
-
-# =============================================================
-# ADMIN
-# =============================================================
+# ================= ADMIN =================
 @app.route("/admin")
 @admin_required
 def admin_home():
     pending_listings = q("SELECT l.*, u.full_name FROM listings l JOIN users u ON u.id=l.user_id WHERE l.status='pending_review' ORDER BY l.id DESC")
     pending_payments = q("SELECT p.*, u.full_name FROM payments p JOIN users u ON u.id=p.user_id WHERE p.status='awaiting_verification' ORDER BY p.id DESC")
-    pending_verifs = q("SELECT v.*, u.full_name, u.role, u.email, u.phone, u.national_id_number FROM verifications v JOIN users u ON u.id=v.user_id WHERE v.status='pending' ORDER BY v.id DESC")
+    pending_verifs = q("SELECT v.*, u.full_name, u.role, u.email, u.phone FROM verifications v JOIN users u ON u.id=v.user_id WHERE v.status='pending' ORDER BY v.id DESC")
     open_reports = q("SELECT r.*, l.title FROM reports r JOIN listings l ON l.id=r.listing_id WHERE r.status='open' ORDER BY r.id DESC")
-    stats = {
-        "active_listings": q("SELECT COUNT(*) c FROM listings WHERE status='active'", one=True)["c"],
-        "revenue": q("SELECT COALESCE(SUM(amount),0) s FROM payments WHERE status='verified'", one=True)["s"],
-        "users": q("SELECT COUNT(*) c FROM users WHERE role!='admin'", one=True)["c"],
-    }
-    return render_page(tab_bar("admin", "/admin") + """
-    <h1>Admin Dashboard</h1>
-    <div class="grid">
-      <div class="card"><div class="muted">Active listings</div><h2>{{ stats.active_listings }}</h2></div>
-      <div class="card"><div class="muted">Revenue</div><h2>${{ '%.2f'|format(stats.revenue) }}</h2></div>
-      <div class="card"><div class="muted">Users</div><h2>{{ stats.users }}</h2></div>
-    </div>
-
-    <div class="card"><h2>Pending verifications ({{ pending_verifs|length }})</h2>
-      <table>
-        <tr><th>User</th><th>ID number</th><th>Docs</th><th>Auto-match</th><th>Action</th></tr>
-        {% for v in pending_verifs %}
-        <tr>
-          <td>{{ v.full_name }}<br><span class="muted">{{ v.role }} · {{ v.phone }}</span></td>
-          <td>{{ v.national_id_number or '—' }}</td>
-          <td>
-            {% if v.id_doc_url %}<a target="_blank" href="/uploads/{{ v.id_doc_url }}">ID</a>{% endif %}
-            {% if v.selfie_url %} · <a target="_blank" href="/uploads/{{ v.selfie_url }}">Selfie</a>{% endif %}
-            {% if v.title_deed_url %} · <a target="_blank" href="/uploads/{{ v.title_deed_url }}">Deed</a>{% endif %}
-            {% if v.agent_license_url %} · <a target="_blank" href="/uploads/{{ v.agent_license_url }}">Licence</a>{% endif %}
-            {% if v.lodge_license_url %} · <a target="_blank" href="/uploads/{{ v.lodge_license_url }}">Lodge</a>{% endif %}
-            {% if v.vehicle_reg_url %} · <a target="_blank" href="/uploads/{{ v.vehicle_reg_url }}">VReg</a>{% endif %}
-            {% if v.vehicle_licence_url %} · <a target="_blank" href="/uploads/{{ v.vehicle_licence_url }}">VLic</a>{% endif %}
-          </td>
-          <td>
-            {% if v.face_match_status == 'auto_pass' %}<span class="badge ok">auto {{ v.face_match_score }}</span>
-            {% elif v.face_match_status == 'manual_only' %}<span class="badge pending">manual only</span>
-            {% else %}<span class="badge pending">{{ v.face_match_score }}</span>{% endif %}
-          </td>
-          <td>
-            <form method="post" action="/admin/verify/{{ v.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Approve</button></form>
-            <form method="post" action="/admin/verify/{{ v.id }}" style="display:inline">
-              <input name="reason" placeholder="reason" style="width:90px;display:inline">
-              <button class="btn sm danger" name="act" value="reject">Reject</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </table>
-    </div>
-
-    <div class="card"><h2>Pending payments ({{ pending_payments|length }})</h2>
-      <table>
-        <tr><th>Ref</th><th>User</th><th>Type</th><th>Amount</th><th>Proof</th><th>Action</th></tr>
-        {% for p in pending_payments %}
-        <tr>
-          <td>{{ p.ref_code }}</td><td>{{ p.full_name }}</td><td>{{ p.type }}</td>
-          <td>${{ '%.2f'|format(p.amount) }}</td>
-          <td>{% if p.proof_url %}<a target="_blank" href="/uploads/{{ p.proof_url }}">view</a>{% endif %}</td>
-          <td>
-            <form method="post" action="/admin/payment/{{ p.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Verify</button></form>
-            <form method="post" action="/admin/payment/{{ p.id }}" style="display:inline">
-              <input name="reason" placeholder="reason" style="width:90px;display:inline">
-              <button class="btn sm danger" name="act" value="reject">Reject</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </table>
-    </div>
-
-    <div class="card"><h2>Pending listings ({{ pending_listings|length }})</h2>
-      <table>
-        <tr><th>Title</th><th>Agent</th><th>Category</th><th>Preview</th><th>Action</th></tr>
-        {% for l in pending_listings %}
-        <tr>
-          <td>{{ l.title }}<br><span class="muted">{{ l.suburb }}, {{ l.city }} — {{ price_label(l) }}</span></td>
-          <td>{{ l.full_name }}</td><td>{{ l.category }}</td>
-          <td><a target="_blank" href="/listing/{{ l.id }}">Open</a></td>
-          <td>
-            <form method="post" action="/admin/listing/{{ l.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Approve</button></form>
-            <form method="post" action="/admin/listing/{{ l.id }}" style="display:inline">
-              <input name="reason" placeholder="reason" style="width:90px;display:inline">
-              <button class="btn sm danger" name="act" value="reject">Reject</button>
-            </form>
-          </td>
-        </tr>
-        {% endfor %}
-      </table>
-    </div>
-
-    <div class="card"><h2>Open reports ({{ open_reports|length }})</h2>
-      <table>
-        <tr><th>Listing</th><th>Reason</th><th>Action</th></tr>
-        {% for r in open_reports %}
-        <tr><td><a href="/listing/{{ r.listing_id }}">{{ r.title }}</a></td><td>{{ r.reason }}</td>
-        <td>
-          <form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm sec" name="act" value="dismiss">Dismiss</button></form>
-          <form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm" name="act" value="hide">Hide</button></form>
-          <form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm danger" name="act" value="remove">Remove</button></form>
-        </td></tr>
-        {% endfor %}
-      </table>
-    </div>
-    """, pending_listings=pending_listings, pending_payments=pending_payments,
-         pending_verifs=pending_verifs, open_reports=open_reports, stats=stats)
-
-
-@app.route("/admin/verifications")
-@admin_required
-def admin_verifications():
-    pending = q("SELECT v.*, u.full_name, u.role, u.email, u.phone, u.national_id_number FROM verifications v JOIN users u ON u.id=v.user_id WHERE v.status='pending' ORDER BY v.id DESC")
-    return render_page(tab_bar("admin","/admin/verifications") + """
-    <h1>Verifications</h1>
-    {% for v in pending %}
-    <div class="card">
-      <b>{{ v.full_name }}</b> <span class="muted">· {{ v.role }} · {{ v.phone }} · ID: {{ v.national_id_number or '—' }}</span>
-      <div class="row" style="margin-top:10px">
-        <div><div class="muted">ID document</div>{% if v.id_doc_url %}<a target="_blank" href="/uploads/{{ v.id_doc_url }}"><img src="/uploads/{{ v.id_doc_url }}" style="max-width:100%;border-radius:6px"></a>{% endif %}</div>
-        <div><div class="muted">Selfie</div>{% if v.selfie_url %}<a target="_blank" href="/uploads/{{ v.selfie_url }}"><img src="/uploads/{{ v.selfie_url }}" style="max-width:100%;border-radius:6px"></a>{% endif %}</div>
-      </div>
-      <p>Auto-match: <b>{{ v.face_match_status or '—' }}</b> ({{ v.face_match_score or '—' }})</p>
-      <form method="post" action="/admin/verify/{{ v.id }}" style="display:inline"><button class="btn" name="act" value="approve">Approve</button></form>
-      <form method="post" action="/admin/verify/{{ v.id }}" style="display:inline">
-        <input name="reason" placeholder="reason" style="width:150px;display:inline">
-        <button class="btn danger" name="act" value="reject">Reject</button>
-      </form>
-    </div>
-    {% else %}<p class="muted">No pending verifications.</p>{% endfor %}
-    """, pending=pending)
-
-
-@app.route("/admin/payments")
-@admin_required
-def admin_payments_page():
-    ps = q("SELECT p.*, u.full_name FROM payments p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 100")
-    return render_page(tab_bar("admin","/admin/payments") + """
-    <h1>Payments</h1>
-    <div class="card"><table>
-      <tr><th>Date</th><th>User</th><th>Type</th><th>Amount</th><th>Ref</th><th>Status</th></tr>
-      {% for p in ps %}<tr><td>{{ p.created_at }}</td><td>{{ p.full_name }}</td><td>{{ p.type }}</td>
-      <td><b>${{ '%.2f'|format(p.amount) }}</b></td><td>{{ p.ref_code }}</td><td>{{ p.status }}</td></tr>{% endfor %}
-    </table></div>
-    """, ps=ps)
-
-
-@app.route("/admin/listings")
-@admin_required
-def admin_listings_page():
-    ls = q("SELECT l.*, u.full_name FROM listings l JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 200")
-    return render_page(tab_bar("admin","/admin/listings") + """
-    <h1>All listings</h1>
-    <div class="card"><table>
-      <tr><th>Title</th><th>Agent</th><th>Category</th><th>Price</th><th>Status</th><th>Featured</th><th>Action</th></tr>
-      {% for l in ls %}
-      <tr>
-        <td>{{ l.title }}<br><span class="muted">{{ l.suburb }}, {{ l.city }}</span></td>
-        <td>{{ l.full_name }}</td><td>{{ l.category }}</td><td>{{ price_label(l) }}</td>
-        <td>{{ l.status }}</td>
-        <td>{% if l.is_featured %}<span class="badge ok">★</span>{% else %}—{% endif %}</td>
-        <td>
-          <form method="post" action="/admin/listing_feature/{{ l.id }}" style="display:inline"><button class="btn sm">{% if l.is_featured %}Unfeature{% else %}Feature{% endif %}</button></form>
-          <form method="post" action="/admin/listing_delete/{{ l.id }}" style="display:inline" onsubmit="return confirm('Delete?')"><button class="btn sm danger">Delete</button></form>
-        </td>
-      </tr>
-      {% endfor %}
-    </table></div>
-    """, ls=ls)
+    stats = {"active_listings": q("SELECT COUNT(*) c FROM listings WHERE status='active'", one=True)["c"], "revenue": q("SELECT COALESCE(SUM(amount),0) s FROM payments WHERE status='verified'", one=True)["s"], "users": q("SELECT COUNT(*) c FROM users WHERE role!='admin'", one=True)["c"]}
+    all_users = q("SELECT *, (SELECT COUNT(*) FROM listings WHERE user_id=users.id) as listing_count FROM users WHERE role!='admin' ORDER BY id DESC")
+    all_listings = q("SELECT l.*, u.full_name FROM listings l JOIN users u ON u.id=l.user_id ORDER BY l.id DESC LIMIT 100")
+    all_payments = q("SELECT p.*, u.full_name FROM payments p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 100")
+    boost_prices = get_boost_prices()
+    return render_page("""
+    <h1>Admin</h1>
+    <div class="card"><h2>💰 Manage Boost Prices</h2><p class="muted">Change what landlords pay for boosting. Changes apply immediately.</p><form action="/admin/boost-prices" method="POST">
+{% for p in boost_prices %}
+<div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
+<label style="flex:1; font-weight:bold;">{{ p.label }} ({{ p.days }} days)</label>
+<span>$</span>
+<input type="number" step="0.01" name="price_{{ p.id }}" value="{{ p.price }}" style="width:120px; padding:8px;">
+</div>
+{% endfor %}
+<button class="btn primary" type="submit" style="width:100%; margin-top:10px;">Save Changes</button>
+</form></div>
+    <div class="grid"><div class="card"><div class="muted">Active listings</div><h2>{{ stats.active_listings }}</h2></div><div class="card"><div class="muted">Revenue</div><h2>${{ '%.2f'|format(stats.revenue) }}</h2></div><div class="card"><div class="muted">Users</div><h2>{{ stats.users }}</h2></div></div>
+    <div class="card"><h2>Pending verifications ({{ pending_verifs|length }})</h2><table><tr><th>User</th><th>Role</th><th>Docs</th><th>Action</th></tr>{% for v in pending_verifs %}<tr><td>{{ v.full_name }}<br><span class="muted">{{ v.email }} · {{ v.phone }}</span></td><td>{{ v.role }}</td><td>{% if v.id_doc_url %}<a target="_blank" href="/uploads/{{ v.id_doc_url }}">ID</a>{% endif %}{% if v.title_deed_url %} · <a target="_blank" href="/uploads/{{ v.title_deed_url }}">Deed</a>{% endif %}{% if v.agent_license_url %} · <a target="_blank" href="/uploads/{{ v.agent_license_url }}">License</a>{% endif %}</td><td><form method="post" action="/admin/verify/{{ v.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Approve</button></form><form method="post" action="/admin/verify/{{ v.id }}" style="display:inline"><input name="reason" placeholder="reason" style="width:90px;display:inline"><button class="btn sm danger" name="act" value="reject">Reject</button></form></td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Pending payments ({{ pending_payments|length }})</h2><table><tr><th>Ref</th><th>User</th><th>Type</th><th>Amount</th><th>Proof</th><th>Action</th></tr>{% for p in pending_payments %}<tr><td>{{ p.ref_code }}</td><td>{{ p.full_name }}</td><td>{{ p.type }}</td><td>${{ '%.2f'|format(p.amount) }}</td><td>{% if p.proof_url %}<a target="_blank" href="/uploads/{{ p.proof_url }}">view</a>{% endif %}{% if p.txn_id %}<br><span class="muted">{{ p.txn_id }}</span>{% endif %}</td><td><form method="post" action="/admin/payment/{{ p.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Verify</button></form><form method="post" action="/admin/payment/{{ p.id }}" style="display:inline"><input name="reason" placeholder="reason" style="width:90px;display:inline"><button class="btn sm danger" name="act" value="reject">Reject</button></form></td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Pending listings ({{ pending_listings|length }})</h2><table><tr><th>Title</th><th>Agent</th><th>Type</th><th>Preview</th><th>Action</th></tr>{% for l in pending_listings %}<tr><td>{{ l.title }}<br><span class="muted">{{ l.suburb }}, {{ l.city }} — {{ l.currency }} {{ '%.2f'|format(l.price) }}</span></td><td>{{ l.full_name }}</td><td>{{ l.type }}</td><td><a target="_blank" href="/listing/{{ l.id }}">Open</a></td><td><form method="post" action="/admin/listing/{{ l.id }}" style="display:inline"><button class="btn sm" name="act" value="approve">Approve</button></form><form method="post" action="/admin/listing/{{ l.id }}" style="display:inline"><input name="reason" placeholder="reason" style="width:90px;display:inline"><button class="btn sm danger" name="act" value="reject">Reject</button></form></td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Open reports ({{ open_reports|length }})</h2><table><tr><th>Listing</th><th>Reason</th><th>Note</th><th>Action</th></tr>{% for r in open_reports %}<tr><td><a href="/listing/{{ r.listing_id }}">{{ r.title }}</a></td><td>{{ r.reason }}</td><td>{{ r.note }}</td><td><form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm sec" name="act" value="dismiss">Dismiss</button></form><form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm" name="act" value="hide">Hide</button></form><form method="post" action="/admin/report/{{ r.id }}" style="display:inline"><button class="btn sm danger" name="act" value="remove">Remove</button></form></td></tr>{% endfor %}</table></div>
+        <div class="card"><h2>Manage Users ({{ all_users|length }})</h2><table><tr><th>Name</th><th>Phone / Email</th><th>Listings</th><th>Status</th><th>Action</th></tr>{% for u in all_users %}<tr><td>{{ u.full_name }}<br><span class="muted">{{ u.role }}</span></td><td>{{ u.phone }}<br><span class="muted">{{ u.email }}</span></td><td>{{ u.listing_count }}</td><td>{% if u.blacklisted %}<span class="badge rej">BLOCKED</span>{% else %}<span class="badge featured">Active</span>{% endif %}</td><td><form method="post" action="/admin/user_toggle/{{ u.id }}" style="display:inline"><button class="btn sm {% if u.blacklisted %}sec{% else %}danger{% endif %}">{% if u.blacklisted %}Unblock{% else %}Block{% endif %}</button></form> <form method="post" action="/admin/user_delete/{{ u.id }}" style="display:inline" onsubmit="return confirm('Delete user + all listings?')"><button class="btn sm danger">Delete</button></form></td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Manage Listings ({{ all_listings|length }})</h2><table><tr><th>Title</th><th>Agent</th><th>Price</th><th>Status</th><th>Action</th></tr>{% for l in all_listings %}<tr><td>{{ l.title }}<br><span class="muted">{{ l.suburb }}, {{ l.city }}</span> {% if l.is_featured %}<span class="badge featured">★ FEATURED</span>{% endif %}</td><td>{{ l.full_name }}</td><td>{{ l.currency }} {{ '%.2f'|format(l.price) }}</td><td>{{ l.status }}</td><td><form method="post" action="/admin/listing_feature/{{ l.id }}" style="display:inline"><button class="btn sm">{% if l.is_featured %}Unfeature{% else %}Make Featured{% endif %}</button></form> <form method="post" action="/admin/listing_delete/{{ l.id }}" style="display:inline" onsubmit="return confirm('Delete listing?')"><button class="btn sm danger">Delete</button></form></td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Transaction History</h2><table><tr><th>Date</th><th>User</th><th>Type</th><th>Amount</th><th>Ref / Txn</th><th>Status</th></tr>{% for p in all_payments %}<tr><td>{{ p.created_at }}</td><td>{{ p.full_name }}</td><td>{{ p.type }}</td><td><b>${{ '%.2f'|format(p.amount) }}</b></td><td>{{ p.ref_code }}{% if p.txn_id %}<br><span class="muted">{{ p.txn_id }}</span>{% endif %}</td><td>{{ p.status }}</td></tr>{% endfor %}</table></div>
+    """, pending_listings=pending_listings, pending_payments=pending_payments, pending_verifs=pending_verifs, open_reports=open_reports, stats=stats, all_users=all_users, boost_prices=boost_prices, all_listings=all_listings, all_payments=all_payments)
 
 
 @app.route("/admin/users")
 @admin_required
-def admin_users_page():
-    us = q("SELECT *, (SELECT COUNT(*) FROM listings WHERE user_id=users.id) listing_count FROM users WHERE role!='admin' ORDER BY id DESC LIMIT 200")
-    return render_page(tab_bar("admin","/admin/users") + """
-    <h1>Users</h1>
-    <div class="card"><table>
-      <tr><th>Name</th><th>Role</th><th>Phone / Email</th><th>Listings</th><th>Verified</th><th>Blocked</th><th>Action</th></tr>
-      {% for u in us %}
-      <tr>
-        <td>{{ u.full_name }}</td><td>{{ u.role }}</td>
-        <td>{{ u.phone }}<br><span class="muted">{{ u.email }}</span></td>
-        <td>{{ u.listing_count }}</td>
-        <td>{% if u.verified_badge %}<span class="badge ok">✅</span>{% else %}—{% endif %}</td>
-        <td>{% if u.blacklisted %}<span class="badge rej">Blocked</span>{% else %}—{% endif %}</td>
-        <td>
-          <form method="post" action="/admin/user_toggle/{{ u.id }}" style="display:inline">
-            <button class="btn sm">{% if u.blacklisted %}Unblock{% else %}Block{% endif %}</button>
-          </form>
-          <form method="post" action="/admin/user_delete/{{ u.id }}" style="display:inline" onsubmit="return confirm('Delete user + listings?')">
-            <button class="btn sm danger">Delete</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </table></div>
-    """, us=us)
+def admin_users():
+    search = request.args.get("q","").strip()
+    if search:
+        users = q("SELECT * FROM users WHERE full_name LIKE ? OR phone LIKE ? OR email LIKE ? ORDER BY id DESC", (f"%{search}%", f"%{search}%", f"%{search}%"))
+    else:
+        users = q("SELECT * FROM users ORDER BY id DESC LIMIT 100")
+    return render_page("""
+    <h1>All Users</h1>
+    <form method="get"><input name="q" placeholder="Search name / phone / email" value="{{ search }}">
+    <button class="btn">Search</button></form>
+    <table><tr><th>ID</th><th>Name</th><th>Phone</th><th>Role</th><th>Verified</th><th>Status</th><th>Action</th></tr>
+    {% for u in users %}
+    <tr>
+      <td>{{ u.id }}</td>
+      <td>{{ u.full_name }}</td>
+      <td>{{ u.phone }}</td>
+      <td>{{ u.role }}</td>
+      <td>{% if u.verified_badge %}✅{% else %}❌{% endif %}</td>
+      <td>{% if u.blacklisted %}🚫 BANNED{% else %}Active{% endif %}</td>
+      <td>
+        <form method="post" action="/admin/user_action" style="display:inline">
+        <input type="hidden" name="user_id" value="{{ u.id }}">
+        <button name="action" value="verify">Verify</button>
+        <button name="action" value="ban">Ban</button>
+        <button name="action" value="unban">Unban</button>
+        <button name="action" value="delete" onclick="return confirm('Delete user?')">Delete</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+    </table>
+    <p><a href="/admin">← Back to Admin</a></p>
+    """, users=users, search=search)
 
-
-@app.route("/admin/transport")
+@app.route("/admin/user_action", methods=["POST"])
 @admin_required
-def admin_transport():
-    ps = q("SELECT p.*, u.full_name FROM transport_providers p JOIN users u ON u.id=p.user_id ORDER BY p.id DESC")
-    return render_page(tab_bar("admin","/admin/transport") + """
-    <h1>Transport providers</h1>
-    <div class="card"><table>
-      <tr><th>Business</th><th>Owner</th><th>Type</th><th>City</th><th>Verified</th><th>Blocked</th><th>Action</th></tr>
-      {% for p in ps %}
-      <tr>
-        <td>{{ p.business_name }}</td><td>{{ p.full_name }}</td><td>{{ p.provider_type }}</td><td>{{ p.city }}</td>
-        <td>{% if p.verified %}<span class="badge ok">✅</span>{% else %}—{% endif %}</td>
-        <td>{% if p.blacklisted %}<span class="badge rej">Blocked</span>{% else %}—{% endif %}</td>
-        <td>
-          <form method="post" action="/admin/transport_toggle/{{ p.id }}" style="display:inline"><button class="btn sm">{% if p.blacklisted %}Unblock{% else %}Block{% endif %}</button></form>
-        </td>
-      </tr>
-      {% endfor %}
-    </table></div>
-    """, ps=ps)
-
-
-@app.route("/admin/durations", methods=["GET","POST"])
-@admin_required
-def admin_durations():
-    if request.method == "POST":
-        label = request.form.get("label","").strip()
-        try:
-            days = int(request.form["days"])
-            price = float(request.form["price_usd"])
-        except Exception:
-            flash("Invalid numbers.", "error"); return redirect("/admin/durations")
-        if not label: flash("Label required.", "error"); return redirect("/admin/durations")
-        ex("INSERT INTO listing_durations(label,days,price_usd) VALUES(?,?,?)", (label, days, price))
-        flash("Added."); return redirect("/admin/durations")
-    durs = q("SELECT * FROM listing_durations ORDER BY days")
-    return render_page(tab_bar("admin","/admin/durations") + """
-    <h1>Listing durations & prices</h1>
-    <div class="card">
-      <table>
-        <tr><th>Label</th><th>Days</th><th>Price (USD)</th><th>Active</th><th>Action</th></tr>
-        {% for d in durs %}
-        <tr><td>{{ d.label }}</td><td>{{ d.days }}</td><td>{{ '%.2f'|format(d.price_usd) }}</td>
-        <td>{{ 'Yes' if d.active else 'No' }}</td>
-        <td>
-          <form method="post" action="/admin/durations/{{ d.id }}/delete" style="display:inline" onsubmit="return confirm('Delete?')"><button class="btn sm danger">Delete</button></form>
-        </td></tr>
-        {% endfor %}
-      </table>
-    </div>
-    <div class="card">
-      <h2>Add duration</h2>
-      <form method="post" class="row">
-        <div><label>Label</label><input name="label" required></div>
-        <div><label>Days</label><input name="days" type="number" required></div>
-        <div><label>Price (USD)</label><input name="price_usd" type="number" step="0.01" required></div>
-        <div style="align-self:flex-end"><button class="btn">Add</button></div>
-      </form>
-    </div>
-    """, durs=durs)
-
-
-@app.route("/admin/durations/<int:did>/delete", methods=["POST"])
-@admin_required
-def admin_duration_delete(did):
-    ex("DELETE FROM listing_durations WHERE id=?", (did,))
-    flash("Deleted."); return redirect("/admin/durations")
-
-
-@app.route("/admin/settings", methods=["GET","POST"])
-@admin_required
-def admin_settings():
-    keys = ["ecocash_number","ecocash_receiver_name","whatsapp_support_number",
-            "whatsapp_support_display_name","site_email","default_currency",
-            "watermark_text","site_credit","developer_name","developer_whatsapp",
-            "developer_email","auto_face_match_enabled","face_match_threshold"]
-    if request.method == "POST":
-        for k in keys:
-            if k in request.form: set_setting(k, request.form[k])
-        flash("Saved."); return redirect("/admin/settings")
-    return render_page(tab_bar("admin","/admin/settings") + """
-    <h1>Settings</h1>
-    <div class="card">
-      <form method="post">
-        {% for k in keys %}
-          <label>{{ k }}</label><input name="{{ k }}" value="{{ get_setting(k) }}">
-        {% endfor %}
-        <div style="margin-top:12px"><button class="btn">Save</button></div>
-      </form>
-    </div>
-    """, keys=keys)
-
-
-# ---------- Admin action routes (BLOCK 2 fix) ----------
-@app.route("/admin/listing_feature/<int:lid>", methods=["POST"])
-@admin_required
-def admin_listing_feature(lid):
-    l = q("SELECT is_featured FROM listings WHERE id=?", (lid,), one=True)
-    if not l: abort(404)
-    ex("UPDATE listings SET is_featured=? WHERE id=?", (0 if l["is_featured"] else 1, lid))
-    flash("Toggled featured."); return redirect(request.referrer or "/admin/listings")
-
-
-@app.route("/admin/listing_delete/<int:lid>", methods=["POST"])
-@admin_required
-def admin_listing_delete(lid):
-    ex("DELETE FROM listings WHERE id=?", (lid,))
-    flash("Listing deleted."); return redirect(request.referrer or "/admin/listings")
-
-
-@app.route("/admin/user_toggle/<int:uid>", methods=["POST"])
-@admin_required
-def admin_user_toggle(uid):
-    u = q("SELECT blacklisted FROM users WHERE id=?", (uid,), one=True)
-    if not u: abort(404)
-    ex("UPDATE users SET blacklisted=? WHERE id=?", (0 if u["blacklisted"] else 1, uid))
-    flash("User toggled."); return redirect(request.referrer or "/admin/users")
-
-
-@app.route("/admin/user_delete/<int:uid>", methods=["POST"])
-@admin_required
-def admin_user_delete(uid):
-    ex("DELETE FROM users WHERE id=? AND role!='admin'", (uid,))
-    flash("User deleted."); return redirect(request.referrer or "/admin/users")
-
-
-@app.route("/admin/transport_toggle/<int:tid>", methods=["POST"])
-@admin_required
-def admin_transport_toggle(tid):
-    p = q("SELECT blacklisted FROM transport_providers WHERE id=?", (tid,), one=True)
-    if not p: abort(404)
-    ex("UPDATE transport_providers SET blacklisted=? WHERE id=?", (0 if p["blacklisted"] else 1, tid))
-    flash("Toggled."); return redirect("/admin/transport")
-
-
+def admin_user_action():
+    uid = request.form.get("user_id")
+    act = request.form.get("action")
+    if act == "verify":
+        ex("UPDATE users SET verified_badge=1, verification_status='verified' WHERE id=?", (uid,))
+    elif act == "ban":
+        ex("UPDATE users SET blacklisted=1 WHERE id=?", (uid,))
+    elif act == "unban":
+        ex("UPDATE users SET blacklisted=0 WHERE id=?", (uid,))
+    elif act == "delete":
+        ex("DELETE FROM users WHERE id=?", (uid,))
+    return redirect("/admin/users")
 @app.route("/admin/verify/<int:vid>", methods=["POST"])
 @admin_required
 def admin_verify(vid):
     v = q("SELECT * FROM verifications WHERE id=?", (vid,), one=True)
     if not v: abort(404)
-    if request.form.get("act") == "approve":
-        ex("UPDATE verifications SET status='verified', reviewed_by=? WHERE id=?", (current_user()["id"], vid))
-        ex("UPDATE users SET verification_status='verified', verified_badge=1, face_verified=1 WHERE id=?", (v["user_id"],))
-        if v["role_snapshot"] == "transport":
-            ex("UPDATE transport_providers SET verified=1 WHERE user_id=?", (v["user_id"],))
-        flash("User verified.")
-    else:
-        ex("UPDATE verifications SET status='rejected', admin_note=?, reviewed_by=? WHERE id=?",
-           (request.form.get("reason",""), current_user()["id"], vid))
-        ex("UPDATE users SET verification_status='rejected' WHERE id=?", (v["user_id"],))
-        flash("Rejected.")
-    return redirect(request.referrer or "/admin")
-
+    if request.form.get("act") == "approve": ex("UPDATE verifications SET status='verified' WHERE id=?", (vid,)); ex("UPDATE users SET verification_status='verified', verified_badge=1 WHERE id=?", (v["user_id"],)); flash("User verified.")
+    else: ex("UPDATE verifications SET status='rejected', admin_note=? WHERE id=?", (request.form.get("reason", ""), vid)); ex("UPDATE users SET verification_status='rejected' WHERE id=?", (v["user_id"],)); flash("Rejected.")
+    return redirect("/admin")
 
 @app.route("/admin/payment/<int:pid>", methods=["POST"])
 @admin_required
@@ -2055,37 +954,38 @@ def admin_payment(pid):
     p = q("SELECT * FROM payments WHERE id=?", (pid,), one=True)
     if not p: abort(404)
     if request.form.get("act") == "approve":
-        ex("UPDATE payments SET status='verified', verified_by=?, verified_at=datetime('now') WHERE id=?",
-           (current_user()["id"], pid))
-        if p["type"] == "listing_fee" and p["listing_id"]:
-            d = q("SELECT * FROM listing_durations WHERE id=?", (p["duration_id"],), one=True)
-            days = d["days"] if d else 30
-            ex("UPDATE listings SET status='pending_review', expires_at=datetime('now', ?) WHERE id=?",
-               (f"+{days} days", p["listing_id"]))
+        ex("UPDATE payments SET status='verified', verified_by=?, verified_at=datetime('now') WHERE id=?", (current_user()["id"], pid))
+        if p["type"] == "per_listing" and p["listing_id"]:
+            tier = q("SELECT * FROM pricing_tiers WHERE id=?", (p["tier_id"],), one=True)
+            days = tier["duration_days"] if tier else 30
+            ex("UPDATE listings SET status='pending_review', expires_at=datetime('now', ?) WHERE id=?", (f"+{days} days", p["listing_id"]))
         elif p["type"] == "subscription":
-            t = q("SELECT * FROM pricing_tiers WHERE id=?", (p["tier_id"],), one=True)
-            days = t["duration_days"] if t else 30
-            ex("INSERT INTO subscriptions(user_id,tier_id,payment_id,starts_at,ends_at) VALUES(?,?,?,datetime('now'),datetime('now',?))",
-               (p["user_id"], p["tier_id"], pid, f"+{days} days"))
+            tier = q("SELECT * FROM pricing_tiers WHERE id=?", (p["tier_id"],), one=True)
+            days = tier["duration_days"] if tier else 30
+            ex("INSERT INTO subscriptions(user_id,tier_id,payment_id,starts_at,ends_at) VALUES(?,?,?,datetime('now'),datetime('now',?))", (p["user_id"], p["tier_id"], pid, f"+{days} days"))
+        if p["type"] == "boost" and p["listing_id"]:
+            days = p["boost_days"] or 7
+            ex("UPDATE listings SET is_featured=1, featured_until=datetime('now', ?) WHERE id=?", (f"+{days} days", p["listing_id"]))
         flash("Payment verified.")
-    else:
-        ex("UPDATE payments SET status='rejected', admin_note=? WHERE id=?",
-           (request.form.get("reason",""), pid))
-        flash("Rejected.")
-    return redirect(request.referrer or "/admin")
-
+    else: ex("UPDATE payments SET status='rejected', admin_note=? WHERE id=?", (request.form.get("reason", ""), pid)); flash("Rejected.")
+    return redirect("/admin")
 
 @app.route("/admin/listing/<int:lid>", methods=["POST"])
 @admin_required
 def admin_listing(lid):
-    if request.form.get("act") == "approve":
-        ex("UPDATE listings SET status='active' WHERE id=?", (lid,))
-        flash("Live.")
+    if request.form.get("act") == "approve": ex("UPDATE listings SET status='active' WHERE id=?", (lid,)); flash("Live.")
+    else: ex("UPDATE listings SET status='rejected' WHERE id=?", (lid,)); flash("Rejected.")
+    return redirect("/admin")
+@app.route("/admin/user/<int:uid>", methods=["POST"])
+@admin_required
+def admin_user(uid):
+    if request.form.get("act") == "block":
+        ex("UPDATE users SET blacklisted=1 WHERE id=?", (uid,))
+        flash("User blocked.")
     else:
-        ex("UPDATE listings SET status='rejected' WHERE id=?", (lid,))
-        flash("Rejected.")
-    return redirect(request.referrer or "/admin")
-
+        ex("UPDATE users SET blacklisted=0 WHERE id=?", (uid,))
+        flash("User unblocked.")
+    return redirect("/admin")
 
 @app.route("/admin/report/<int:rid>", methods=["POST"])
 @admin_required
@@ -2093,27 +993,184 @@ def admin_report(rid):
     r = q("SELECT * FROM reports WHERE id=?", (rid,), one=True)
     if not r: abort(404)
     act = request.form.get("act")
-    if act == "dismiss":
-        ex("UPDATE reports SET status='dismissed', actioned_by=? WHERE id=?", (current_user()["id"], rid))
-    elif act == "hide":
-        ex("UPDATE reports SET status='actioned', actioned_by=? WHERE id=?", (current_user()["id"], rid))
-        ex("UPDATE listings SET status='hidden' WHERE id=?", (r["listing_id"],))
-    elif act == "remove":
-        ex("UPDATE reports SET status='actioned', actioned_by=? WHERE id=?", (current_user()["id"], rid))
-        ex("UPDATE listings SET status='rejected' WHERE id=?", (r["listing_id"],))
-    flash("Updated."); return redirect(request.referrer or "/admin")
+    if act == "dismiss": ex("UPDATE reports SET status='dismissed', actioned_by=? WHERE id=?", (current_user()["id"], rid))
+    elif act == "hide": ex("UPDATE reports SET status='actioned', actioned_by=? WHERE id=?", (current_user()["id"], rid)); ex("UPDATE listings SET status='hidden' WHERE id=?", (r["listing_id"],))
+    elif act == "remove": ex("UPDATE reports SET status='actioned', actioned_by=? WHERE id=?", (current_user()["id"], rid)); ex("UPDATE listings SET status='rejected' WHERE id=?", (r["listing_id"],))
+    flash("Updated."); return redirect("/admin")
 
+@app.route("/admin/messages")
+@admin_required
+def admin_messages():
+    convs = q("SELECT c.*, l.title, u.full_name AS agent_name FROM conversations c JOIN listings l ON l.id=c.listing_id JOIN users u ON u.id=c.agent_id ORDER BY c.last_activity DESC LIMIT 200")
+    return render_page("""
+    <div class="card"><h1>All conversations</h1><table><tr><th>Listing</th><th>Agent</th><th>Tenant</th><th>Last activity</th><th></th></tr>{% for c in convs %}<tr><td>{{ c.title }}</td><td>{{ c.agent_name }}</td><td>{{ c.tenant_name or 'Anonymous' }}{% if c.tenant_phone %}<br><span class="muted">{{ c.tenant_phone }}</span>{% endif %}</td><td>{{ c.last_activity }}</td><td><a href="/admin/messages/{{ c.id }}">Read</a></td></tr>{% endfor %}</table></div>
+    """, convs=convs)
 
-# =============================================================
-# BOOT
-# =============================================================
+@app.route("/admin/messages/<int:cid>")
+@admin_required
+def admin_thread(cid):
+    c = q("SELECT * FROM conversations WHERE id=?", (cid,), one=True)
+    if not c: abort(404)
+    msgs = q("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (cid,))
+    return render_page("""
+    <div class="card"><h1>Conversation #{{ c.id }}</h1><div class="chat-box">{% for m in msgs %}<div class="msg {{ m.sender }}">{{ m.body }}<span class="t">{{ m.sender }} · {{ m.created_at }}</span></div>{% endfor %}</div></div>
+    """, c=c, msgs=msgs)
+
+@app.route("/admin/pricing", methods=["GET", "POST"])
+@admin_required
+def admin_pricing():
+    if request.method == "POST":
+        ex("INSERT INTO pricing_tiers(name,type,duration_days,listing_limit,price_usd) VALUES(?,?,?,?,?)", (request.form["name"], request.form["type"], int(request.form["duration_days"]), int(request.form["listing_limit"]) if request.form.get("listing_limit") else None, float(request.form["price_usd"])))
+        flash("Tier added."); return redirect("/admin/pricing")
+    tiers = q("SELECT * FROM pricing_tiers ORDER BY id DESC")
+    return render_page("""
+    <div class="card"><h1>Pricing tiers</h1><form method="post" class="row"><div><label>Name</label><input name="name" required></div><div><label>Type</label><select name="type"><option value="per_listing">per_listing</option><option value="subscription">subscription</option></select></div><div><label>Duration days</label><input name="duration_days" type="number" value="30" required></div><div><label>Limit</label><input name="listing_limit" type="number"></div><div><label>Price USD</label><input name="price_usd" type="number" step="0.01" required></div><div style="align-self:flex-end"><button class="btn">Add</button></div></form>
+      <table style="margin-top:14px"><tr><th>ID</th><th>Name</th><th>Type</th><th>Days</th><th>Limit</th><th>Price</th></tr>{% for t in tiers %}<tr><td>{{ t.id }}</td><td>{{ t.name }}</td><td>{{ t.type }}</td><td>{{ t.duration_days }}</td><td>{{ t.listing_limit or '∞' }}</td><td>${{ '%.2f'|format(t.price_usd) }}</td></tr>{% endfor %}</table></div>
+    """, tiers=tiers)
+
+@app.route("/admin/settings", methods=["GET", "POST"])
+@admin_required
+def admin_settings():
+    keys = ["ecocash_number", "ecocash_receiver_name", "whatsapp_support_number", "whatsapp_support_display_name", "site_email", "default_currency", "watermark_text", "site_credit", "developer_name", "developer_whatsapp", "developer_email"]
+    if request.method == "POST":
+        for k in keys:
+            if k in request.form: set_setting(k, request.form[k])
+        flash("Saved."); return redirect("/admin/settings")
+    return render_page("""
+    <div class="card"><h1>Settings</h1><form method="post">{% for k in keys %}<label>{{ k }}</label><input name="{{ k }}" value="{{ get_setting(k) }}">{% endfor %}<div style="margin-top:12px"><button class="btn">Save</button></div></form></div>
+    """, keys=keys)
+
+# ================= LISTING MANAGEMENT (owner) =================
+def own_listing_or_404(lid):
+    u = current_user()
+    l = q("SELECT * FROM listings WHERE id=?", (lid,), one=True)
+    if not l or (u["role"] != "admin" and l["user_id"] != u["id"]): abort(404)
+    return u, l
+
+def remove_listing(lid):
+    """Delete a listing + its photo files; keep payment records (unlinked) for the books."""
+    for p in q("SELECT url FROM listing_photos WHERE listing_id=?", (lid,)):
+        try: os.remove(os.path.join(UPLOAD_DIR, p["url"]))
+        except OSError: pass
+    ex("UPDATE payments SET listing_id=NULL WHERE listing_id=?", (lid,))
+    ex("DELETE FROM listings WHERE id=?", (lid,))
+
+@app.route("/listing/<int:lid>/edit", methods=["GET", "POST"])
+@login_required()
+def listing_edit(lid):
+    u, l = own_listing_or_404(lid)
+    if request.method == "POST":
+        d = request.form
+        try:
+            ex("UPDATE listings SET type=?, title=?, description=?, price=?, currency=?, rooms=?, amenities=?, city=?, suburb=?, lat=?, lng=?, contact_name=?, contact_phone=? WHERE id=?",
+               (d["type"], d["title"], d.get("description", ""), float(d["price"]), d.get("currency", "USD"), int(d["rooms"]) if d.get("rooms") else None, d.get("amenities", ""), d["city"], d.get("suburb", ""), float(d["lat"]) if d.get("lat") else None, float(d["lng"]) if d.get("lng") else None, d.get("contact_name", ""), d.get("contact_phone", ""), lid))
+        except (KeyError, ValueError):
+            flash("Please check the form values.", "error"); return redirect(f"/listing/{lid}/edit")
+        n = q("SELECT COUNT(*) c FROM listing_photos WHERE listing_id=?", (lid,), one=True)["c"]
+        for i, f in enumerate(request.files.getlist("photos")):
+            name = save_upload(f, f"l{lid}_{n + i}")
+            if name: ex("INSERT INTO listing_photos(listing_id,url,watermarked,sort_order) VALUES(?,?,?,?)", (lid, name, 1, n + i))
+        flash("Listing updated."); return redirect("/dashboard")
+    photos = q("SELECT * FROM listing_photos WHERE listing_id=? ORDER BY sort_order", (lid,))
+    return render_page("""
+    <div class="card">
+      <h1>Edit listing</h1>
+      <form method="post" enctype="multipart/form-data">
+        <div class="row"><div><label>Title</label><input name="title" value="{{ l.title }}" required></div><div><label>Type</label><select name="type">{% for t in ['rent','sale','shop'] %}<option value="{{ t }}" {{ 'selected' if l.type==t }}>{{ t }}</option>{% endfor %}</select></div></div>
+        <div class="row"><div><label>Price</label><input name="price" type="number" step="0.01" value="{{ l.price }}" required></div><div><label>Currency</label><select name="currency">{% for c in ['USD','ZWG'] %}<option {{ 'selected' if l.currency==c }}>{{ c }}</option>{% endfor %}</select></div><div><label>Rooms</label><input name="rooms" type="number" value="{{ l.rooms or '' }}"></div></div>
+        <div class="row"><div><label>City</label><input name="city" value="{{ l.city }}" required></div><div><label>Suburb</label><input name="suburb" value="{{ l.suburb or '' }}"></div></div>
+        <div class="row"><div><label>Latitude</label><input name="lat" step="0.000001" value="{{ l.lat or '' }}"></div><div><label>Longitude</label><input name="lng" step="0.000001" value="{{ l.lng or '' }}"></div></div>
+        <label>Amenities (comma-separated)</label><input name="amenities" value="{{ l.amenities or '' }}"><label>Description</label><textarea name="description" rows="4">{{ l.description or '' }}</textarea>
+        <label>Contact name</label><input name="contact_name" value="{{ l.contact_name or '' }}"><label>Contact phone (WhatsApp)</label><input name="contact_phone" value="{{ l.contact_phone or '' }}">
+        <label>Current photos: {{ photos|length }} — add more</label><input type="file" name="photos" multiple accept="image/*">
+        <div style="margin-top:14px"><button class="btn">Save changes</button> <a class="btn sec" href="/dashboard">Cancel</a></div>
+      </form>
+    </div>
+    """, l=l, photos=photos)
+
+@app.route("/listing/<int:lid>/delete", methods=["POST"])
+@login_required()
+def listing_delete(lid):
+    u, l = own_listing_or_404(lid)
+    remove_listing(lid)
+    flash("Listing deleted."); return redirect("/dashboard")
+
+@app.route("/listing/<int:lid>/toggle_taken", methods=["POST"])
+@login_required()
+def listing_toggle_taken(lid):
+    u, l = own_listing_or_404(lid)
+    if l["status"] == "active": ex("UPDATE listings SET status='taken' WHERE id=?", (lid,)); flash("Marked as taken — hidden from search.")
+    elif l["status"] == "taken": ex("UPDATE listings SET status='active' WHERE id=?", (lid,)); flash("Listing is available again.")
+    return redirect("/dashboard")
+
+@app.route("/listing/<int:lid>/boost", methods=["GET", "POST"])
+@login_required()
+def listing_boost(lid):
+    u, l = own_listing_or_404(lid)
+    if l["status"] != "active": flash("Only live listings can be boosted.", "error"); return redirect("/dashboard")
+    prices = get_boost_prices()
+    if request.method == "POST":
+        bp = q("SELECT * FROM boost_prices WHERE id=?", (request.form.get("boost_id"),), one=True)
+        if not bp: abort(400)
+        pid = ex("INSERT INTO payments(user_id,listing_id,type,amount,currency,ref_code,status,boost_days) VALUES(?,?,'boost',?,'USD',?,'awaiting_verification',?)", (u["id"], lid, bp["price"], gen_ref(), bp["days"]))
+        return redirect(f"/checkout/{pid}")
+    return render_page("""
+    <div class="card" style="max-width:560px;margin:0 auto">
+      <h1>🚀 Boost “{{ l.title }}”</h1>
+      <p class="muted">Boosted listings appear first on the home page with a ★ Featured badge. Boost gives visibility only — it does not guarantee a tenant.</p>
+      <form method="post">{% for p in prices %}<label style="display:flex;gap:10px;align-items:center;font-weight:600"><input type="radio" name="boost_id" value="{{ p.id }}" style="width:auto" required> {{ p.label }} — ${{ '%.2f'|format(p.price) }}</label>{% endfor %}
+      <div style="margin-top:12px"><button class="btn">Continue to payment</button> <a class="btn sec" href="/dashboard">Cancel</a></div></form>
+    </div>
+    """, l=l, prices=prices)
+
+# ================= ADMIN: missing handlers used by the admin page =================
+@app.route("/admin/user_toggle/<int:uid>", methods=["POST"])
+@admin_required
+def admin_user_toggle(uid):
+    u = q("SELECT blacklisted FROM users WHERE id=? AND role!='admin'", (uid,), one=True)
+    if not u: abort(404)
+    ex("UPDATE users SET blacklisted=? WHERE id=?", (0 if u["blacklisted"] else 1, uid))
+    flash("User updated."); return redirect("/admin")
+
+@app.route("/admin/user_delete/<int:uid>", methods=["POST"])
+@admin_required
+def admin_user_delete(uid):
+    if not q("SELECT 1 FROM users WHERE id=? AND role!='admin'", (uid,), one=True): abort(404)
+    try:
+        ex("DELETE FROM users WHERE id=?", (uid,)); flash("User deleted.")
+    except sqlite3.IntegrityError:
+        flash("This user has payment or chat history, so can't be deleted. Block them instead.", "error")
+    return redirect("/admin")
+
+@app.route("/admin/listing_feature/<int:lid>", methods=["POST"])
+@admin_required
+def admin_listing_feature(lid):
+    l = q("SELECT is_featured FROM listings WHERE id=?", (lid,), one=True)
+    if not l: abort(404)
+    ex("UPDATE listings SET is_featured=?, featured_until=NULL WHERE id=?", (0 if l["is_featured"] else 1, lid))
+    flash("Featured status updated."); return redirect("/admin")
+
+@app.route("/admin/listing_delete/<int:lid>", methods=["POST"])
+@admin_required
+def admin_listing_delete(lid):
+    remove_listing(lid); flash("Listing deleted."); return redirect("/admin")
+
+def migrate():
+    """Add new columns to existing databases safely."""
+    with app.app_context():
+        d = db()
+        def cols(t): return [r["name"] for r in d.execute(f"PRAGMA table_info({t})")]
+        if "is_featured" not in cols("listings"): d.execute("ALTER TABLE listings ADD COLUMN is_featured INTEGER DEFAULT 0")
+        if "featured_until" not in cols("listings"): d.execute("ALTER TABLE listings ADD COLUMN featured_until TEXT")
+        if "boost_days" not in cols("payments"): d.execute("ALTER TABLE payments ADD COLUMN boost_days INTEGER")
+        d.commit()
+
+# Auto-create / migrate database (runs on Render too)
 try:
-    init_db()
+    init_db(); migrate()
 except Exception as e:
     print(f"DB init: {e}")
-
 if __name__ == "__main__":
-    init_db()
     print("\n▶  http://127.0.0.1:5000")
     print("   Admin: admin@accommodationlink.co.zw / Admin@123\n")
     port = int(os.environ.get("PORT", 5000))
